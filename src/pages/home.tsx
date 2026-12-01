@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { BadgeDollarSign, ChevronLeft, ChevronRight, HardDrive, Pencil, Save, Settings2, Trash2, TriangleAlert, Plus, X, Receipt, Printer, CircleCheck, Undo2 } from "lucide-react";
+import { doc, onSnapshot, serverTimestamp, setDoc } from "firebase/firestore";
+import { db } from "@/lib/firebase";
+import { BadgeDollarSign, ChevronLeft, ChevronRight, Pencil, Save, Settings2, Trash2, TriangleAlert, Plus, X, Receipt, Printer, CircleCheck, Undo2, Cloud, CloudOff, LoaderCircle, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -33,7 +35,10 @@ interface Payload { version: 3; entries: Record<string, Entry>; settings: Settin
 
 const APP_ID = "3921dfd1-04cf-470e-87ef-9dd99ef4b49a";
 const KEY = `aether:${APP_ID}:records`;
-const DEFAULT_SETTINGS: Settings = { nom: "Karl Orichefqui", region: "Montréal", tauxPeriodes: [{ debut: "2000-01-01", taux: TAUX_2026 }, { debut: "2027-01-01", taux: TAUX_DEFAUT }], charte: CHARTE_AGENT_DEFAUT };
+const MIGRE_KEY = `cpc:migre-nuage`;
+/** Petit résumé lu par la page d'accueil (index.html). */
+const RESUME_KEY = "cpc:resume";
+const DEFAULT_SETTINGS: Settings = { nom: "", region: "Montréal", tauxPeriodes: [{ debut: "2000-01-01", taux: TAUX_2026 }, { debut: "2027-01-01", taux: TAUX_DEFAUT }], charte: CHARTE_AGENT_DEFAUT };
 const EMPTY_ENTRY: Entry = {
   depot: "", statut: "", trajetsPA: 0, trajetsDom: 0, kmAutre: 0, dejeuner: false, diner: false, souper: false, fauxFrais: false,
   location: 0, essence: 0, hotel: 0, hebParente: 0, ffParente: 0, autres: 0, remarques: "",
@@ -114,6 +119,8 @@ function readStore(): { payload: Payload; state: LoadState } {
   }
 }
 
+const VIDE: Payload = { version: 3, entries: {}, settings: DEFAULT_SETTINGS, comptes: [] };
+
 /* ---------- Calculs ---------- */
 const MOIS = ["Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre"];
 const JOURS_COURTS = ["D", "L", "M", "M", "J", "V", "S"];
@@ -187,15 +194,23 @@ const HEAT = [
   "bg-[#004990] text-white",
 ];
 
-export function HomePage() {
-  const initial = useRef(readStore());
-  const [payload, setPayload] = useState<Payload>(initial.current.payload);
-  const [loadState, setLoadState] = useState<LoadState>(initial.current.state);
+export function HomePage({ uid }: { uid: string }) {
+  // Données d'avant la synchronisation (ce navigateur) : servent seulement à l'offre d'envoi unique.
+  const legacy = useRef(readStore());
+  const [migrationFaite, setMigrationFaite] = useState(() => { try { return window.localStorage.getItem(MIGRE_KEY) === "1" } catch { return true } });
+  const [payload, setPayload] = useState<Payload>(VIDE);
+  const payloadRef = useRef<Payload>(VIDE);
+  const [loadState, setLoadState] = useState<LoadState>("ok");
   const [saveError, setSaveError] = useState(false);
+  const [pret, setPret] = useState(false);
+  const [docExiste, setDocExiste] = useState(false);
+  const [sync, setSync] = useState<"ok" | "enregistrement" | "horsligne">("ok");
+  const [enLigne, setEnLigne] = useState(() => navigator.onLine);
+  const docRef = useMemo(() => doc(db, "utilisateurs", uid), [uid]);
   const [year, setYear] = useState(2027);
   const todayIso = iso(new Date());
   const [selected, setSelected] = useState(() => (todayIso.startsWith("2027") ? todayIso : "2027-01-04"));
-  const [draft, setDraft] = useState<Draft>(() => toDraft(initial.current.payload.entries[selected]));
+  const [draft, setDraft] = useState<Draft>(() => toDraft(undefined));
   const [dirty, setDirty] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [ratesOpen, setRatesOpen] = useState(false);
@@ -216,14 +231,22 @@ export function HomePage() {
     return () => { window.clearTimeout(t); window.removeEventListener("afterprint", fin) };
   }, [aImprimer]);
 
-  // Recharger quand un autre onglet modifie les données
+  // Firestore = source de vérité, en temps réel (autres appareils compris).
   useEffect(() => {
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key !== KEY) return;
-      const r = readStore(); setPayload(r.payload); setLoadState(r.state);
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    return onSnapshot(docRef, { includeMetadataChanges: true }, (snap) => {
+      setSync(snap.metadata.hasPendingWrites ? "enregistrement" : snap.metadata.fromCache && !navigator.onLine ? "horsligne" : "ok");
+      if (!snap.exists()) { setDocExiste(false); setLoadState("ok"); setPret(true); return }
+      setDocExiste(true);
+      const brut = snap.data()?.donnees;
+      const p = typeof brut === "string" ? parsePayload(brut) : null;
+      if (!p) { setLoadState("invalid"); setPret(true); return }
+      payloadRef.current = p; setPayload(p); setLoadState("ok"); setPret(true);
+    }, () => { setSaveError(true); setPret(true) });
+  }, [docRef]);
+  useEffect(() => {
+    const on = () => setEnLigne(true); const off = () => setEnLigne(false);
+    window.addEventListener("online", on); window.addEventListener("offline", off);
+    return () => { window.removeEventListener("online", on); window.removeEventListener("offline", off) };
   }, []);
 
   // Rafraîchir le formulaire si les données changent ailleurs (sans écraser une saisie en cours)
@@ -231,14 +254,35 @@ export function HomePage() {
   useEffect(() => { if (!dirty) setDraft(toDraft(savedSel)) }, [savedSel, dirty]);
 
   const write = useCallback((mutate: (p: Payload) => Payload): boolean => {
+    if (!pret) { toast.error("Tes données ne sont pas encore chargées."); return false }
     if (loadState === "invalid") { setSaveError(true); return false }
-    let base = payload;
-    try { const raw = window.localStorage.getItem(KEY); if (raw !== null) { const p = parsePayload(raw); if (p) base = p } } catch { /* lecture impossible */ }
-    const next = mutate(base);
-    setPayload(next);
-    try { window.localStorage.setItem(KEY, JSON.stringify(next)); setSaveError(false); return true }
-    catch { setSaveError(true); return false }
-  }, [payload, loadState]);
+    const next = mutate(payloadRef.current);
+    payloadRef.current = next; setPayload(next);
+    // Hors ligne, l'écriture est gardée en cache puis envoyée au retour du réseau.
+    setDoc(docRef, { donnees: JSON.stringify(next), misAJour: serverTimestamp() })
+      .then(() => setSaveError(false), () => setSaveError(true));
+    return true;
+  }, [pret, loadState, docRef]);
+
+  const aMigrer = !migrationFaite && (Object.keys(legacy.current.payload.entries).length > 0 || legacy.current.payload.comptes.length > 0);
+  const marquerMigre = () => { try { window.localStorage.setItem(MIGRE_KEY, "1") } catch { /* ignore */ } setMigrationFaite(true) };
+  const migrer = () => {
+    const L = legacy.current.payload;
+    const ok = write((p) => {
+      const pris = new Set(p.comptes.flatMap((c) => c.dates)); const ids = new Set(p.comptes.map((c) => c.id));
+      const ajout = L.comptes.filter((c) => !ids.has(c.id) && !c.dates.some((d) => pris.has(d)));
+      return { ...p, entries: { ...L.entries, ...p.entries }, comptes: [...p.comptes, ...ajout], settings: docExiste ? p.settings : L.settings };
+    });
+    if (ok) { marquerMigre(); toast.success("Saisies envoyées vers le nuage", { description: "Les journées déjà synchronisées ont été conservées." }) }
+  };
+
+  // Résumé pour la page d'accueil de cet appareil
+  useEffect(() => {
+    if (!pret) return;
+    let dernier = "";
+    for (const c of payload.comptes) if (c.statut === "paye") for (const d of c.dates) if (d > dernier) dernier = d;
+    try { window.localStorage.setItem(RESUME_KEY, JSON.stringify({ jours: Object.keys(payload.entries).length, attente: payload.comptes.filter((c) => c.statut !== "paye").length, payeJusqua: dernier })) } catch { /* ignore */ }
+  }, [payload, pret]);
 
   const selectDay = (d: string) => {
     if (dirty && !window.confirm("Les modifications de cette journée ne sont pas enregistrées. Continuer quand même ?")) return;
@@ -321,11 +365,24 @@ export function HomePage() {
     <div className="mx-auto grid w-full max-w-[1500px] gap-6 px-4 py-5 lg:grid-cols-[minmax(0,1fr)_420px]">
       {/* ===== Colonne principale : année ===== */}
       <section aria-labelledby="annee-titre" className="min-w-0 space-y-5">
+        {!pret && (
+          <div role="status" className="flex items-center gap-2 rounded-xl border border-[#9bc2e8] bg-[#e5eff9] p-3 text-sm text-[#111111]">
+            <LoaderCircle className="size-4 shrink-0 animate-spin text-[#004990]" aria-hidden="true" />Chargement de tes données…
+          </div>
+        )}
         {(loadState !== "ok" || saveError) && (
           <div role="alert" className="flex items-start gap-2 rounded-xl border border-[#ca261a] bg-[#f9e9e8] p-3 text-sm text-[#111111]">
             <TriangleAlert className="mt-0.5 size-4 shrink-0 text-[#ca261a]" aria-hidden="true" />
-            <p>{loadState === "invalid" ? "Les données enregistrées n'ont pas pu être chargées. Elles ne seront pas écrasées ; vos nouvelles saisies restent en mémoire."
-              : "Vos dernières modifications n'ont pas pu être enregistrées dans ce navigateur. Gardez cette page ouverte pour ne pas les perdre."}</p>
+            <p>{loadState === "invalid" ? "Les données du nuage n'ont pas pu être lues. Elles ne seront pas écrasées."
+              : "La synchronisation a échoué. Vérifie ta connexion, puis recharge la page."}</p>
+          </div>
+        )}
+        {pret && aMigrer && loadState === "ok" && (
+          <div role="region" aria-label="Saisies de ce navigateur" className="flex flex-wrap items-center gap-3 rounded-xl border-2 border-dashed border-[#004990] bg-[#e5eff9] p-3 text-sm text-[#111111]">
+            <Upload className="size-4 shrink-0 text-[#004990]" aria-hidden="true" />
+            <p className="flex-1">Ce navigateur contient {Object.keys(legacy.current.payload.entries).length} journée(s) et {legacy.current.payload.comptes.length} compte(s) saisis avant la synchronisation. Les envoyer dans le nuage ?</p>
+            <Button size="sm" onClick={migrer}><Upload aria-hidden="true" />Envoyer vers le nuage</Button>
+            <Button size="sm" variant="ghost" onClick={marquerMigre}>Ignorer</Button>
           </div>
         )}
         <div className="flex flex-wrap items-center gap-3">
@@ -338,10 +395,14 @@ export function HomePage() {
           <div className="ml-auto flex items-center gap-2">
             <Popover>
               <PopoverTrigger asChild>
-                <Button variant="outline" size="sm"><HardDrive aria-hidden="true" />Stocké dans ce navigateur</Button>
+                <Button variant="outline" size="sm" aria-live="polite">
+                  {!enLigne || sync === "horsligne" ? <CloudOff aria-hidden="true" /> : sync === "enregistrement" ? <LoaderCircle aria-hidden="true" className="animate-spin" /> : <Cloud aria-hidden="true" />}
+                  {!enLigne || sync === "horsligne" ? "Hors ligne" : sync === "enregistrement" ? "Enregistrement…" : "Synchronisé"}
+                </Button>
               </PopoverTrigger>
-              <PopoverContent className="w-80 text-sm">
-                Vos saisies sont conservées dans ce navigateur seulement : elles ne sont pas partagées avec d'autres personnes, ne sont pas synchronisées vers d'autres navigateurs ou appareils, sont visibles par toute personne utilisant ce profil de navigateur et sont supprimées si les données du navigateur sont effacées.
+              <PopoverContent className="w-80 space-y-2 text-sm">
+                <p>Tes données sont enregistrées dans ton compte et se synchronisent sur tous les appareils où tu te connectes avec le même compte Google. Personne d'autre n'y a accès.</p>
+                <p className="text-muted-foreground">Hors ligne, tes modifications sont gardées sur l'appareil et envoyées automatiquement au retour du réseau.</p>
               </PopoverContent>
             </Popover>
             <Button size="sm" onClick={() => setComptesOpen(true)}><Receipt aria-hidden="true" />Comptes de dépenses</Button>

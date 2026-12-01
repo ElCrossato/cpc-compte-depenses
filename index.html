@@ -4,9 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#004990" />
-    <meta name="description" content="Frais de transport : saisie quotidienne, totaux et comptes de dépenses." />
+    <meta name="description" content="CPC Compte de Dépenses : saisie quotidienne, totaux et comptes de dépenses." />
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
-    <title>Frais de transport · Accueil</title>
+    <title>CPC Compte de Dépenses</title>
     <style>
       :root {
         --bleu-fonce: #004990; --bleu: #0467c6; --bleu-moyen: #3685d1; --bleu-pale: #9bc2e8; --bleu-tres-pale: #e5eff9;
@@ -53,7 +53,7 @@
     <header>
       <div class="barre">
         <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#ca261a"/><path d="M7 11.5h18v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 7 21.5z" fill="#fff"/><path d="M7 11.5l9 6.5 9-6.5" fill="none" stroke="#ca261a" stroke-width="1.8" stroke-linejoin="round"/></svg>
-        <div><p class="titre">Frais de transport</p><p class="sous">Mesure des itinéraires · Postes Canada</p></div>
+        <div><p class="titre">CPC Compte de Dépenses</p><p class="sous">Mesure des itinéraires · Postes Canada</p></div>
       </div>
     </header>
     <main id="contenu">
@@ -99,23 +99,20 @@
         </article>
       </section>
     </main>
-    <footer><div>Vos données sont conservées dans ce navigateur seulement : elles ne sont pas envoyées sur Internet ni synchronisées entre vos appareils.</div></footer>
+    <footer><div>Connecte-toi avec ton compte Google dans l'application : tes données se synchronisent sur tous tes appareils et toi seul y as accès.</div></footer>
 
     <script type="module">
-      // Résumé lu dans les données locales de l'application (aucun envoi réseau).
+      // Résumé enregistré par l'application sur cet appareil (aucun envoi réseau).
       try {
-        const brut = localStorage.getItem("aether:3921dfd1-04cf-470e-87ef-9dd99ef4b49a:records");
-        const d = brut ? JSON.parse(brut) : null;
-        const jours = d && d.entries ? Object.keys(d.entries).length : 0;
-        const comptes = d && Array.isArray(d.comptes) ? d.comptes : [];
-        let dernier = "";
-        for (const c of comptes) if (c.statut === "paye") for (const j of c.dates || []) if (j > dernier) dernier = j;
-        document.getElementById("nb-jours").textContent = String(jours);
-        document.getElementById("nb-attente").textContent = String(comptes.filter((c) => c.statut !== "paye").length);
-        document.getElementById("paye-jusqua").textContent = dernier
-          ? new Date(dernier + "T12:00:00").toLocaleDateString("fr-CA", { day: "numeric", month: "long", year: "numeric" })
-          : "Aucun paiement";
-      } catch { /* données indisponibles : on garde les tirets */ }
+        const r = JSON.parse(localStorage.getItem("cpc:resume") || "null");
+        if (r) {
+          document.getElementById("nb-jours").textContent = String(r.jours);
+          document.getElementById("nb-attente").textContent = String(r.attente);
+          document.getElementById("paye-jusqua").textContent = r.payeJusqua
+            ? new Date(r.payeJusqua + "T12:00:00").toLocaleDateString("fr-CA", { day: "numeric", month: "long", year: "numeric" })
+            : "Aucun paiement";
+        }
+      } catch { /* résumé indisponible : on garde les tirets */ }
     </script>
   </body>
 </html>

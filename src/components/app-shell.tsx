@@ -11,7 +11,7 @@ function BrandMark() {
   );
 }
 
-export function AppShell({ children }: { children: ReactNode }) {
+export function AppShell({ children, action }: { children: ReactNode; action?: ReactNode }) {
   return (
     <div className="flex min-h-screen flex-col">
       <a href="#travail" className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-md focus:bg-background focus:px-3 focus:py-2 focus:text-foreground focus:ring-2 focus:ring-ring">
@@ -22,10 +22,11 @@ export function AppShell({ children }: { children: ReactNode }) {
           <a href="./" className="flex items-center gap-3 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white" aria-label="Retour à l'accueil">
             <BrandMark />
             <span className="leading-tight">
-              <span className="block text-[15px] font-semibold tracking-tight">Frais de transport</span>
+              <span className="block text-[15px] font-semibold tracking-tight">CPC Compte de Dépenses</span>
               <span className="block text-xs text-white/85">Mesure des itinéraires · Postes Canada</span>
             </span>
           </a>
+          {action && <div className="ml-auto">{action}</div>}
         </div>
       </header>
       <main className="flex flex-1 flex-col">{children}</main>
