@@ -1,0 +1,924 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { BadgeDollarSign, ChevronLeft, ChevronRight, HardDrive, Pencil, Save, Settings2, Trash2, TriangleAlert, Plus, X, Receipt, Printer, CircleCheck, Undo2 } from "lucide-react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { Badge } from "@/components/ui/badge";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
+import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { cn } from "@/lib/utils";
+import {
+  CHARTE_AGENT_DEFAUT, DEPOTS, ferie, SEUIL_KM_ANNUEL, STATUTS, TAUX_2026, TAUX_DEFAUT, type Depot, type Taux,
+} from "@/data/reference";
+
+/* ---------- Types & stockage ---------- */
+interface Entry {
+  depot: string; statut: string;
+  trajetsPA: number; trajetsDom: number; kmAutre: number;
+  dejeuner: boolean; diner: boolean; souper: boolean; fauxFrais: boolean;
+  location: number; essence: number; hotel: number;
+  hebParente: number; ffParente: number; autres: number;
+  remarques: string;
+}
+interface PeriodeTaux { debut: string; taux: Taux }
+interface Settings { nom: string; region: "Montréal" | "Québec"; tauxPeriodes: PeriodeTaux[]; charte: Record<string, number> }
+/** Compte de dépenses : regroupe des journées ; « paye » colore les journées en vert. */
+interface Compte { id: string; nom: string; dates: string[]; statut: "attente" | "paye"; creeLe: string; payeLe: string }
+interface Payload { version: 3; entries: Record<string, Entry>; settings: Settings; comptes: Compte[] }
+
+const APP_ID = "3921dfd1-04cf-470e-87ef-9dd99ef4b49a";
+const KEY = `aether:${APP_ID}:records`;
+const DEFAULT_SETTINGS: Settings = { nom: "Karl Orichefqui", region: "Montréal", tauxPeriodes: [{ debut: "2000-01-01", taux: TAUX_2026 }, { debut: "2027-01-01", taux: TAUX_DEFAUT }], charte: CHARTE_AGENT_DEFAUT };
+const EMPTY_ENTRY: Entry = {
+  depot: "", statut: "", trajetsPA: 0, trajetsDom: 0, kmAutre: 0, dejeuner: false, diner: false, souper: false, fauxFrais: false,
+  location: 0, essence: 0, hotel: 0, hebParente: 0, ffParente: 0, autres: 0, remarques: "",
+};
+
+const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+function normEntry(v: unknown): Entry | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  return {
+    depot: typeof o.depot === "string" ? o.depot : "", statut: typeof o.statut === "string" ? o.statut : "",
+    trajetsPA: num(o.trajetsPA), trajetsDom: num(o.trajetsDom), kmAutre: num(o.kmAutre),
+    dejeuner: o.dejeuner === true, diner: o.diner === true, souper: o.souper === true, fauxFrais: o.fauxFrais === true,
+    location: num(o.location), essence: num(o.essence), hotel: num(o.hotel),
+    hebParente: num(o.hebParente), ffParente: num(o.ffParente), autres: num(o.autres),
+    remarques: typeof o.remarques === "string" ? o.remarques : "",
+  };
+}
+function lireTaux(v: unknown): Taux {
+  const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>; const t = { ...TAUX_DEFAUT };
+  for (const k of Object.keys(t) as (keyof Taux)[]) if (typeof o[k] === "number" && Number.isFinite(o[k])) t[k] = o[k] as number;
+  return t;
+}
+/** v2 : périodes de taux datées. v1 (un seul jeu de taux) devient une période unique. */
+function lirePeriodes(s: Record<string, unknown>): PeriodeTaux[] {
+  if (Array.isArray(s.tauxPeriodes)) {
+    const l = (s.tauxPeriodes as unknown[]).flatMap((p) => {
+      const o = p as Record<string, unknown>;
+      return o && typeof o.debut === "string" && /^\d{4}-\d{2}-\d{2}$/.test(o.debut) ? [{ debut: o.debut, taux: lireTaux(o.taux) }] : [];
+    });
+    // Ancienne valeur par défaut (taux 2027 appliqués dès 2026) : remplacée par 2026-et-avant + 2027
+    if (l.length === 1 && l[0].debut === "2026-01-01" && JSON.stringify(l[0].taux) === JSON.stringify(TAUX_DEFAUT)) return DEFAULT_SETTINGS.tauxPeriodes;
+    if (l.length) return l.sort((a, b) => a.debut.localeCompare(b.debut));
+  }
+  if (s.taux) return [{ debut: "2000-01-01", taux: TAUX_2026 }, { debut: "2027-01-01", taux: lireTaux(s.taux) }];
+  return DEFAULT_SETTINGS.tauxPeriodes;
+}
+function tauxPour(date: string, s: Settings): Taux {
+  let t = s.tauxPeriodes[0]?.taux ?? TAUX_DEFAUT;
+  for (const p of s.tauxPeriodes) if (p.debut <= date) t = p.taux;
+  return t;
+}
+function parsePayload(raw: string): Payload | null {
+  try {
+    const p = JSON.parse(raw) as Record<string, unknown>;
+    if (!p || typeof p !== "object" || typeof p.entries !== "object" || p.entries === null) return null;
+    const entries: Record<string, Entry> = {};
+    for (const [k, v] of Object.entries(p.entries as Record<string, unknown>)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(k)) continue;
+      const e = normEntry(v); if (e) entries[k] = e;
+    }
+    const s = (p.settings ?? {}) as Partial<Settings> & Record<string, unknown>;
+    const settings: Settings = {
+      nom: typeof s.nom === "string" ? s.nom : DEFAULT_SETTINGS.nom,
+      region: s.region === "Québec" ? "Québec" : "Montréal",
+      tauxPeriodes: lirePeriodes(s),
+      charte: s.charte && typeof s.charte === "object" ? s.charte : { ...CHARTE_AGENT_DEFAUT },
+    };
+    const comptes: Compte[] = Array.isArray(p.comptes) ? (p.comptes as unknown[]).flatMap((c) => {
+      const o = c as Record<string, unknown>;
+      if (!o || typeof o.id !== "string" || !Array.isArray(o.dates)) return [];
+      const dates = (o.dates as unknown[]).filter((d): d is string => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+      return [{ id: o.id, nom: typeof o.nom === "string" ? o.nom : "Compte", dates, statut: o.statut === "paye" ? "paye" as const : "attente" as const,
+        creeLe: typeof o.creeLe === "string" ? o.creeLe : "", payeLe: typeof o.payeLe === "string" ? o.payeLe : "" }];
+    }) : [];
+    return { version: 3, entries, settings, comptes };
+  } catch { return null }
+}
+type LoadState = "ok" | "unavailable" | "invalid";
+function readStore(): { payload: Payload; state: LoadState } {
+  try {
+    const raw = window.localStorage.getItem(KEY);
+    if (raw === null) return { payload: { version: 3, entries: {}, settings: DEFAULT_SETTINGS, comptes: [] }, state: "ok" };
+    const p = parsePayload(raw);
+    return p ? { payload: p, state: "ok" } : { payload: { version: 3, entries: {}, settings: DEFAULT_SETTINGS, comptes: [] }, state: "invalid" };
+  } catch {
+    return { payload: { version: 3, entries: {}, settings: DEFAULT_SETTINGS, comptes: [] }, state: "unavailable" };
+  }
+}
+
+/* ---------- Calculs ---------- */
+const MOIS = ["Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre"];
+const JOURS_COURTS = ["D", "L", "M", "M", "J", "V", "S"];
+const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const fromIso = (s: string) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+const money = (n: number) => n.toLocaleString("fr-CA", { style: "currency", currency: "CAD" });
+const kmFmt = (n: number) => `${n.toLocaleString("fr-CA", { maximumFractionDigits: 1 })} km`;
+const longDate = (d: Date) => d.toLocaleDateString("fr-CA", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+const depotByCode = new Map(DEPOTS.map((d) => [d.code, d]));
+const depotsSorted = [...DEPOTS].sort((a, b) => a.code.localeCompare(b.code, "fr", { numeric: true }));
+
+interface Calc { km: number; montantKm: number; subsistance: number; longue: number; total: number }
+const ZERO: Calc = { km: 0, montantKm: 0, subsistance: 0, longue: 0, total: 0 };
+function chartKm(d: Depot | undefined, region: Settings["region"]) { return d ? num(region === "Montréal" ? d.kmMtl : d.kmQc) : 0 }
+function calc(e: Entry | undefined, s: Settings, date: string): Calc {
+  if (!e) return ZERO;
+  const t = tauxPour(date, s);
+  const km = chartKm(depotByCode.get(e.depot), s.region) * e.trajetsPA + num(s.charte[e.depot]) * e.trajetsDom + e.kmAutre;
+  const montantKm = km * t.km;
+  const subsistance = (e.dejeuner ? t.dejeuner : 0) + (e.diner ? t.diner : 0) + (e.souper ? t.souper : 0) + (e.fauxFrais ? t.fauxFrais : 0);
+  const longue = e.location + e.essence + e.hotel + e.hebParente * t.hebergementParente + e.ffParente * t.fauxFraisParente + e.autres;
+  return { km, montantKm, subsistance, longue, total: montantKm + subsistance + longue };
+}
+function add(a: Calc, b: Calc): Calc { return { km: a.km + b.km, montantKm: a.montantKm + b.montantKm, subsistance: a.subsistance + b.subsistance, longue: a.longue + b.longue, total: a.total + b.total } }
+
+/* ---------- Brouillon du formulaire ---------- */
+type Draft = Omit<Entry, "trajetsPA" | "trajetsDom" | "kmAutre" | "location" | "essence" | "hotel" | "hebParente" | "ffParente" | "autres"> &
+  Record<"trajetsPA" | "trajetsDom" | "kmAutre" | "location" | "essence" | "hotel" | "hebParente" | "ffParente" | "autres", string>;
+const NUM_FIELDS = ["trajetsPA", "trajetsDom", "kmAutre", "location", "essence", "hotel", "hebParente", "ffParente", "autres"] as const;
+function toDraft(e: Entry | undefined): Draft {
+  const x = e ?? EMPTY_ENTRY; const d = { ...x } as unknown as Draft;
+  for (const f of NUM_FIELDS) d[f] = x[f] ? String(x[f]) : "";
+  return d;
+}
+function fromDraft(d: Draft): Entry {
+  const e = { ...d } as unknown as Entry;
+  for (const f of NUM_FIELDS) { const v = parseFloat(String(d[f]).replace(",", ".")); e[f] = Number.isFinite(v) && v >= 0 ? v : 0 }
+  return e;
+}
+const isEmpty = (e: Entry) => JSON.stringify(e) === JSON.stringify(EMPTY_ENTRY);
+
+/* ---------- Composants ---------- */
+function NumField({ id, label, value, onChange, suffix, step = "1" }: { id: string; label: string; value: string; onChange: (v: string) => void; suffix?: string; step?: string }) {
+  return (
+    <div className="grid gap-1">
+      <Label htmlFor={id} className="text-xs font-medium">{label}</Label>
+      <div className="relative">
+        <Input id={id} type="number" inputMode="decimal" min={0} step={step} value={value} onChange={(ev) => onChange(ev.target.value)} className={cn("h-9 tabular-nums", suffix && "pr-10")} />
+        {suffix && <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground" aria-hidden="true">{suffix}</span>}
+      </div>
+    </div>
+  );
+}
+
+function Chip({ pressed, onClick, children, sub }: { pressed: boolean; onClick: () => void; children: React.ReactNode; sub: string }) {
+  return (
+    <button type="button" aria-pressed={pressed} onClick={onClick}
+      className={cn("flex flex-col items-start rounded-xl border px-3 py-2 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        pressed ? "border-primary bg-primary text-primary-foreground" : "border-border bg-card hover:bg-muted")}>
+      <span className="font-medium">{pressed ? "✓ " : ""}{children}</span>
+      <span className={cn("text-xs tabular-nums", pressed ? "text-primary-foreground" : "text-muted-foreground")}>{sub}</span>
+    </button>
+  );
+}
+
+const HEAT = [
+  "bg-card text-foreground",
+  "bg-[#e5eff9] text-[#111111]",
+  "bg-[#9bc2e8] text-[#111111]",
+  "bg-[#3685d1] text-[#111111]",
+  "bg-[#004990] text-white",
+];
+
+export function HomePage() {
+  const initial = useRef(readStore());
+  const [payload, setPayload] = useState<Payload>(initial.current.payload);
+  const [loadState, setLoadState] = useState<LoadState>(initial.current.state);
+  const [saveError, setSaveError] = useState(false);
+  const [year, setYear] = useState(2027);
+  const todayIso = iso(new Date());
+  const [selected, setSelected] = useState(() => (todayIso.startsWith("2027") ? todayIso : "2027-01-04"));
+  const [draft, setDraft] = useState<Draft>(() => toDraft(initial.current.payload.entries[selected]));
+  const [dirty, setDirty] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [ratesOpen, setRatesOpen] = useState(false);
+  const [comptesOpen, setComptesOpen] = useState(() => window.location.hash === "#comptes");
+  const [aImprimer, setAImprimer] = useState<Compte | null>(null);
+  const editorRef = useRef<HTMLDivElement>(null);
+  const { entries, settings, comptes } = payload;
+  const compteParDate = useMemo(() => {
+    const m = new Map<string, Compte>(); for (const c of comptes) for (const d of c.dates) m.set(d, c); return m;
+  }, [comptes]);
+
+  // Impression d'un rapport de compte de dépenses
+  useEffect(() => {
+    if (!aImprimer) return;
+    const fin = () => setAImprimer(null);
+    window.addEventListener("afterprint", fin);
+    const t = window.setTimeout(() => window.print(), 50);
+    return () => { window.clearTimeout(t); window.removeEventListener("afterprint", fin) };
+  }, [aImprimer]);
+
+  // Recharger quand un autre onglet modifie les données
+  useEffect(() => {
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== KEY) return;
+      const r = readStore(); setPayload(r.payload); setLoadState(r.state);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  // Rafraîchir le formulaire si les données changent ailleurs (sans écraser une saisie en cours)
+  const savedSel = entries[selected];
+  useEffect(() => { if (!dirty) setDraft(toDraft(savedSel)) }, [savedSel, dirty]);
+
+  const write = useCallback((mutate: (p: Payload) => Payload): boolean => {
+    if (loadState === "invalid") { setSaveError(true); return false }
+    let base = payload;
+    try { const raw = window.localStorage.getItem(KEY); if (raw !== null) { const p = parsePayload(raw); if (p) base = p } } catch { /* lecture impossible */ }
+    const next = mutate(base);
+    setPayload(next);
+    try { window.localStorage.setItem(KEY, JSON.stringify(next)); setSaveError(false); return true }
+    catch { setSaveError(true); return false }
+  }, [payload, loadState]);
+
+  const selectDay = (d: string) => {
+    if (dirty && !window.confirm("Les modifications de cette journée ne sont pas enregistrées. Continuer quand même ?")) return;
+    setSelected(d); setDraft(toDraft(entries[d])); setDirty(false);
+    if (window.matchMedia("(max-width: 1023px)").matches) editorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  const changeYear = (y: number) => {
+    if (dirty && !window.confirm("Les modifications de cette journée ne sont pas enregistrées. Continuer quand même ?")) return;
+    const k = iso(new Date(y, selDate.getMonth(), Math.min(selDate.getDate(), new Date(y, selDate.getMonth() + 1, 0).getDate())));
+    setYear(y); setSelected(k); setDraft(toDraft(entries[k])); setDirty(false);
+  };
+  const patch = (p: Partial<Draft>) => { setDraft((d) => ({ ...d, ...p })); setDirty(true) };
+
+  const save = () => {
+    const e = fromDraft(draft);
+    const ok = write((p) => {
+      const nextEntries = { ...p.entries };
+      if (isEmpty(e)) delete nextEntries[selected]; else nextEntries[selected] = e;
+      return { ...p, entries: nextEntries };
+    });
+    if (ok) { setDirty(false); toast.success("Enregistré", { description: longDate(fromIso(selected)) }) }
+  };
+  const clearDay = () => {
+    const ok = write((p) => { const n = { ...p.entries }; delete n[selected]; return { ...p, entries: n } });
+    if (ok) { setDraft(toDraft(undefined)); setDirty(false); toast.success("Journée effacée") }
+  };
+
+  /* Agrégats */
+  const daily = useMemo(() => {
+    const m = new Map<string, Calc>();
+    for (const [k, e] of Object.entries(entries)) m.set(k, calc(e, settings, k));
+    return m;
+  }, [entries, settings]);
+  const selDate = fromIso(selected);
+  const draftCalc = calc(fromDraft(draft), settings, selected);
+  const tauxJour = tauxPour(selected, settings);
+  const sumRange = (from: Date, to: Date) => {
+    let acc = ZERO; for (const [k, c] of daily) { const d = fromIso(k); if (d >= from && d <= to) acc = add(acc, c) } return acc;
+  };
+  const weekStart = new Date(selDate); weekStart.setDate(selDate.getDate() - selDate.getDay());
+  const weekEnd = new Date(weekStart); weekEnd.setDate(weekStart.getDate() + 6);
+  const sameDay = (c: Calc) => c; // jour = brouillon courant
+  const dayTotals = sameDay(draftCalc);
+  const delta = (c: Calc) => add(c, { km: draftCalc.km - (daily.get(selected)?.km ?? 0), montantKm: draftCalc.montantKm - (daily.get(selected)?.montantKm ?? 0), subsistance: draftCalc.subsistance - (daily.get(selected)?.subsistance ?? 0), longue: draftCalc.longue - (daily.get(selected)?.longue ?? 0), total: draftCalc.total - (daily.get(selected)?.total ?? 0) });
+  const weekTotals = delta(sumRange(weekStart, weekEnd));
+  const monthTotals = delta(sumRange(new Date(selDate.getFullYear(), selDate.getMonth(), 1), new Date(selDate.getFullYear(), selDate.getMonth() + 1, 0)));
+  const yearTotalsSel = delta(sumRange(new Date(selDate.getFullYear(), 0, 1), new Date(selDate.getFullYear(), 11, 31)));
+
+  const months = useMemo(() => MOIS.map((nom, i) => {
+    let acc = ZERO; let jours = 0;
+    for (const [k, c] of daily) { const d = fromIso(k); if (d.getFullYear() === year && d.getMonth() === i) { acc = add(acc, c); jours++ } }
+    return { nom, i, jours, ...acc };
+  }), [daily, year]);
+  const yearTotals = months.reduce((a, m) => add(a, m), ZERO);
+  const suivi = useMemo(() => {
+    let paye = 0, attente = 0, libre = 0, nLibre = 0; let dernierPaye = "";
+    for (const [k, c] of daily) {
+      if (!k.startsWith(String(year))) continue;
+      const cp = compteParDate.get(k);
+      if (cp?.statut === "paye") { paye += c.total; if (k > dernierPaye) dernierPaye = k }
+      else if (cp) attente += c.total; else { libre += c.total; nLibre++ }
+    }
+    return { paye, attente, libre, nLibre, dernierPaye };
+  }, [daily, compteParDate, year]);
+  const yearDays = months.reduce((a, m) => a + m.jours, 0);
+
+  const yearMax = useMemo(() => {
+    let mx = 0; for (const [k, c] of daily) if (k.startsWith(String(year))) mx = Math.max(mx, c.total); return mx;
+  }, [daily, year]);
+  const bucket = (t: number) => (t <= 0 ? 0 : yearMax <= 0 ? 1 : Math.min(4, Math.ceil((t / yearMax) * 4)));
+
+  const selDepot = depotByCode.get(draft.depot);
+  const kmChart = chartKm(selDepot, settings.region);
+  const kmDom = num(settings.charte[draft.depot]);
+  const holiday = ferie(selected);
+  const weekend = selDate.getDay() === 0 || selDate.getDay() === 6;
+  const kmPct = Math.min(100, (yearTotals.km / SEUIL_KM_ANNUEL) * 100);
+
+  return (
+    <div className="mx-auto grid w-full max-w-[1500px] gap-6 px-4 py-5 lg:grid-cols-[minmax(0,1fr)_420px]">
+      {/* ===== Colonne principale : année ===== */}
+      <section aria-labelledby="annee-titre" className="min-w-0 space-y-5">
+        {(loadState !== "ok" || saveError) && (
+          <div role="alert" className="flex items-start gap-2 rounded-xl border border-[#ca261a] bg-[#f9e9e8] p-3 text-sm text-[#111111]">
+            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-[#ca261a]" aria-hidden="true" />
+            <p>{loadState === "invalid" ? "Les données enregistrées n'ont pas pu être chargées. Elles ne seront pas écrasées ; vos nouvelles saisies restent en mémoire."
+              : "Vos dernières modifications n'ont pas pu être enregistrées dans ce navigateur. Gardez cette page ouverte pour ne pas les perdre."}</p>
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1">
+            <Button variant="ghost" size="icon" aria-label="Année précédente" onClick={() => changeYear(year - 1)}><ChevronLeft /></Button>
+            <h1 id="annee-titre" className="text-2xl font-semibold tabular-nums tracking-tight">{year}</h1>
+            <Button variant="ghost" size="icon" aria-label="Année suivante" onClick={() => changeYear(year + 1)}><ChevronRight /></Button>
+          </div>
+          <div className="text-sm"><span className="font-semibold tabular-nums">{money(yearTotals.total)}</span> <span className="text-muted-foreground">· {kmFmt(yearTotals.km)} · {yearDays} jour{yearDays > 1 ? "s" : ""} saisis</span></div>
+          <div className="ml-auto flex items-center gap-2">
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button variant="outline" size="sm"><HardDrive aria-hidden="true" />Stocké dans ce navigateur</Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-80 text-sm">
+                Vos saisies sont conservées dans ce navigateur seulement : elles ne sont pas partagées avec d'autres personnes, ne sont pas synchronisées vers d'autres navigateurs ou appareils, sont visibles par toute personne utilisant ce profil de navigateur et sont supprimées si les données du navigateur sont effacées.
+              </PopoverContent>
+            </Popover>
+            <Button size="sm" onClick={() => setComptesOpen(true)}><Receipt aria-hidden="true" />Comptes de dépenses</Button>
+            <Button variant="outline" size="sm" onClick={() => setRatesOpen(true)}><BadgeDollarSign aria-hidden="true" />Montants alloués</Button>
+            <Button variant="outline" size="sm" onClick={() => setSettingsOpen(true)}><Settings2 aria-hidden="true" />Paramètres</Button>
+          </div>
+        </div>
+
+        {/* Calendrier annuel */}
+        <figure aria-labelledby="cal-cap" className="rounded-2xl border bg-card p-4">
+          <figcaption id="cal-cap" className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-semibold">Calendrier des frais</span>
+            <span className="flex items-center gap-1.5 text-xs text-muted-foreground" aria-label="Légende : intensité du montant quotidien">
+              0 $
+              {HEAT.map((h, i) => <span key={i} className={cn("size-3.5 rounded-[4px] border", h)} aria-hidden="true" />)}
+              {money(yearMax)}
+              <span className="ml-3 inline-flex items-center gap-1"><span className="size-3.5 rounded-[4px] border bg-[#9dd099]" aria-hidden="true" />Payé</span>
+              <span className="ml-2 inline-flex items-center gap-1"><span className="size-3.5 rounded-[4px] border-2 border-dashed border-[#004990]" aria-hidden="true" />En attente</span>
+              <span className="ml-2 inline-flex items-center gap-1"><span className="size-0 border-l-[6px] border-t-[6px] border-l-transparent border-t-[#ca261a]" aria-hidden="true" />Férié</span>
+            </span>
+          </figcaption>
+          <div className="grid gap-x-5 gap-y-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+            {MOIS.map((nom, mi) => {
+              const first = new Date(year, mi, 1); const days = new Date(year, mi + 1, 0).getDate();
+              const m = months[mi];
+              return (
+                <div key={nom}>
+                  <div className="mb-1.5 flex items-baseline justify-between">
+                    <h2 className="text-sm font-semibold">{nom}</h2>
+                    <span className="text-xs tabular-nums text-muted-foreground">{m.total ? money(m.total) : "—"}</span>
+                  </div>
+                  <div className="grid grid-cols-7 gap-1" role="group" aria-label={`${nom} ${year}`}>
+                    {JOURS_COURTS.map((j, i) => <span key={i} className="text-center text-[10px] font-medium text-muted-foreground" aria-hidden="true">{j}</span>)}
+                    {Array.from({ length: first.getDay() }, (_, i) => <span key={`b${i}`} aria-hidden="true" />)}
+                    {Array.from({ length: days }, (_, di) => {
+                      const d = new Date(year, mi, di + 1); const k = iso(d); const c = daily.get(k); const b = bucket(c?.total ?? 0);
+                      const fer = ferie(k); const we = d.getDay() === 0 || d.getDay() === 6; const isSel = k === selected;
+                      const cp = compteParDate.get(k); const paye = cp?.statut === "paye";
+                      return (
+                        <button key={k} type="button" onClick={() => selectDay(k)} aria-pressed={isSel}
+                          aria-label={`${longDate(d)}${fer ? `, férié : ${fer.nom}${fer.reporte ? " (reporté)" : ""}` : ""}${c ? `, ${money(c.total)}, ${kmFmt(c.km)}` : ", aucune saisie"}${cp ? (paye ? `, payé (${cp.nom})` : `, en attente de paiement (${cp.nom})`) : ""}`}
+                          className={cn("relative aspect-square rounded-md border text-[11px] tabular-nums transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1",
+                            paye ? "bg-[#9dd099] text-[#111111]" : cn(HEAT[b], b === 0 && we && "bg-muted"), cp && !paye && "border-2 border-dashed border-[#004990]", c && "font-bold underline decoration-2 underline-offset-2",
+                            isSel && "ring-2 ring-[#ca261a] ring-offset-1 ring-offset-card", k === todayIso && "border-foreground")}>
+                          {di + 1}
+                          {fer && <span className="absolute right-0 top-0 size-0 rounded-tr-md border-l-[7px] border-t-[7px] border-l-transparent border-t-[#ca261a]" aria-hidden="true" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </figure>
+
+        {/* Sommaire annuel (équivalent tabulaire du calendrier) */}
+        <section aria-labelledby="sommaire-titre" className="rounded-2xl border bg-card">
+          <h2 id="sommaire-titre" className="px-4 pt-4 text-sm font-semibold">Sommaire annuel {year}</h2>
+          <div className="overflow-x-auto p-2">
+            <Table>
+              <caption className="sr-only">Totaux mensuels de l'année {year}</caption>
+              <TableHeader>
+                <TableRow>
+                  <TableHead scope="col">Mois</TableHead><TableHead scope="col" className="text-right">Jours</TableHead>
+                  <TableHead scope="col" className="text-right">Km</TableHead><TableHead scope="col" className="text-right">Kilométrage</TableHead>
+                  <TableHead scope="col" className="text-right">Subsistance</TableHead><TableHead scope="col" className="text-right">Longue durée / autres</TableHead>
+                  <TableHead scope="col" className="text-right">Total</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {months.map((m) => (
+                  <TableRow key={m.nom}>
+                    <TableHead scope="row" className="font-medium">
+                      <button type="button" className="rounded hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => selectDay(iso(new Date(year, m.i, 1)))}>{m.nom}</button>
+                    </TableHead>
+                    <TableCell className="text-right tabular-nums">{m.jours || "—"}</TableCell>
+                    <TableCell className="text-right tabular-nums">{m.km ? m.km.toLocaleString("fr-CA") : "—"}</TableCell>
+                    <TableCell className="text-right tabular-nums">{m.montantKm ? money(m.montantKm) : "—"}</TableCell>
+                    <TableCell className="text-right tabular-nums">{m.subsistance ? money(m.subsistance) : "—"}</TableCell>
+                    <TableCell className="text-right tabular-nums">{m.longue ? money(m.longue) : "—"}</TableCell>
+                    <TableCell className="text-right font-semibold tabular-nums">{m.total ? money(m.total) : "—"}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+              <TableFooter>
+                <TableRow>
+                  <TableHead scope="row">Total</TableHead>
+                  <TableCell className="text-right tabular-nums">{yearDays}</TableCell>
+                  <TableCell className="text-right tabular-nums">{yearTotals.km.toLocaleString("fr-CA")}</TableCell>
+                  <TableCell className="text-right tabular-nums">{money(yearTotals.montantKm)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{money(yearTotals.subsistance)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{money(yearTotals.longue)}</TableCell>
+                  <TableCell className="text-right font-semibold tabular-nums">{money(yearTotals.total)}</TableCell>
+                </TableRow>
+              </TableFooter>
+            </Table>
+          </div>
+          <div className="border-t px-4 py-3">
+            <div className="mb-1 flex justify-between text-xs"><span className="font-medium">Kilométrage personnel cumulé</span><span className="tabular-nums">{yearTotals.km.toLocaleString("fr-CA")} / {SEUIL_KM_ANNUEL.toLocaleString("fr-CA")} km</span></div>
+            <div className="h-2 overflow-hidden rounded-full bg-muted" role="progressbar" aria-label="Kilométrage cumulé par rapport au seuil" aria-valuemin={0} aria-valuemax={SEUIL_KM_ANNUEL} aria-valuenow={Math.round(yearTotals.km)}>
+              <div className={cn("h-full rounded-full", yearTotals.km >= SEUIL_KM_ANNUEL ? "bg-[#ca261a]" : "bg-primary")} style={{ width: `${kmPct}%` }} />
+            </div>
+          </div>
+        </section>
+      </section>
+
+      {/* ===== Colonne : journée + totaux ===== */}
+      <aside aria-label="Journée sélectionnée et totaux" className="space-y-5 lg:sticky lg:top-[4.75rem] lg:max-h-[calc(100vh-5.5rem)] lg:overflow-y-auto lg:pb-4">
+        <div className="grid grid-cols-2 gap-2" aria-label="Totaux">
+          {([["Jour", selDate.toLocaleDateString("fr-CA", { day: "numeric", month: "short" }), dayTotals],
+            ["Semaine", `${weekStart.toLocaleDateString("fr-CA", { day: "numeric", month: "short" })} – ${weekEnd.toLocaleDateString("fr-CA", { day: "numeric", month: "short" })}`, weekTotals],
+            ["Mois", MOIS[selDate.getMonth()], monthTotals],
+            ["Année", String(selDate.getFullYear()), yearTotalsSel]] as const).map(([t, sub, c], i) => (
+            <div key={t} className={cn("rounded-2xl border p-3", i === 3 ? "border-[#004990] bg-[#004990] text-white" : "bg-card")}>
+              <p className="text-xs font-semibold uppercase tracking-wide">{t} <span className={cn("font-normal normal-case", i === 3 ? "text-white/85" : "text-muted-foreground")}>· {sub}</span></p>
+              <p className="mt-1 text-xl font-semibold tabular-nums">{money(c.total)}</p>
+              <p className={cn("text-xs tabular-nums", i === 3 ? "text-white/85" : "text-muted-foreground")}>{kmFmt(c.km)}</p>
+            </div>
+          ))}
+        </div>
+
+        <div ref={editorRef} id="travail" tabIndex={-1} className="scroll-mt-20 rounded-2xl border bg-card focus:outline-none">
+          <div className="flex items-start justify-between gap-2 border-b p-4">
+            <div>
+              <h2 className="text-base font-semibold first-letter:uppercase">{longDate(selDate)}</h2>
+              <div className="mt-1 flex flex-wrap gap-1.5">
+                {holiday && <Badge className="bg-[#ca261a] text-white">Férié · {holiday.nom}{holiday.reporte ? ` (reporté du ${fromIso(holiday.dateOrigine).toLocaleDateString("fr-CA", { day: "numeric", month: "long" })})` : ""}</Badge>}
+                {weekend && <Badge variant="secondary">Fin de semaine</Badge>}
+                {compteParDate.get(selected) && (compteParDate.get(selected)!.statut === "paye"
+                  ? <Badge className="bg-[#9dd099] text-[#111111]">Payé · {compteParDate.get(selected)!.nom}</Badge>
+                  : <Badge variant="outline" className="border-dashed border-[#004990] text-foreground">En attente · {compteParDate.get(selected)!.nom}</Badge>)}
+                {dirty && <Badge variant="outline" className="border-[#b07d00] text-foreground">Non enregistré</Badge>}
+              </div>
+            </div>
+            <div className="text-right">
+              <p className="text-xs text-muted-foreground">Total du jour</p>
+              <p className="text-xl font-semibold tabular-nums text-primary">{money(draftCalc.total)}</p>
+            </div>
+          </div>
+
+          <form className="space-y-5 p-4" onSubmit={(ev) => { ev.preventDefault(); save() }}>
+            <fieldset className="grid grid-cols-2 gap-3">
+              <legend className="sr-only">Affectation</legend>
+              <div className="col-span-2 grid gap-1">
+                <Label htmlFor="depot" className="text-xs font-medium">Dépôt</Label>
+                <Select value={draft.depot || "__none"} onValueChange={(v) => patch({ depot: v === "__none" ? "" : v })}>
+                  <SelectTrigger id="depot" className="h-9 w-full"><SelectValue placeholder="Choisir un dépôt" /></SelectTrigger>
+                  <SelectContent className="max-h-80">
+                    <SelectItem value="__none">Aucun</SelectItem>
+                    {depotsSorted.map((d) => <SelectItem key={d.code} value={d.code}>{d.code} · {d.bureau}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                {selDepot && <p className="text-xs text-muted-foreground">{selDepot.adresse}</p>}
+              </div>
+              <div className="col-span-2 grid gap-1">
+                <Label htmlFor="statut" className="text-xs font-medium">Statut</Label>
+                <Select value={draft.statut || "__none"} onValueChange={(v) => patch({ statut: v === "__none" ? "" : v })}>
+                  <SelectTrigger id="statut" className="h-9 w-full"><SelectValue placeholder="Choisir un statut" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none">Aucun</SelectItem>
+                    {STATUTS.map((s) => <SelectItem key={s.code} value={s.code}>{s.label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+            </fieldset>
+
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-semibold">Kilométrage <span className="font-normal text-muted-foreground">· {money(draftCalc.montantKm)}</span></legend>
+              <div className="grid grid-cols-3 gap-2">
+                <NumField id="tpa" label="Trajets port d'attache" value={draft.trajetsPA} onChange={(v) => patch({ trajetsPA: v })} />
+                <NumField id="tdom" label="Trajets domicile" value={draft.trajetsDom} onChange={(v) => patch({ trajetsDom: v })} />
+                <NumField id="kma" label="Km autre" value={draft.kmAutre} onChange={(v) => patch({ kmAutre: v })} suffix="km" step="0.1" />
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {selDepot ? <>Charte {settings.region} : {kmChart} km/trajet · Domicile : {kmDom ? `${kmDom} km/trajet` : "non défini (Paramètres)"} · Total {kmFmt(draftCalc.km)}</> : `Total ${kmFmt(draftCalc.km)}`}
+              </p>
+            </fieldset>
+
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-semibold">Frais de subsistance <span className="font-normal text-muted-foreground">· {money(draftCalc.subsistance)}</span></legend>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-2">
+                <Chip pressed={draft.dejeuner} onClick={() => patch({ dejeuner: !draft.dejeuner })} sub={money(tauxJour.dejeuner)}>Déjeuner</Chip>
+                <Chip pressed={draft.diner} onClick={() => patch({ diner: !draft.diner })} sub={money(tauxJour.diner)}>Dîner</Chip>
+                <Chip pressed={draft.souper} onClick={() => patch({ souper: !draft.souper })} sub={money(tauxJour.souper)}>Souper</Chip>
+                <Chip pressed={draft.fauxFrais} onClick={() => patch({ fauxFrais: !draft.fauxFrais })} sub={money(tauxJour.fauxFrais)}>Faux frais</Chip>
+              </div>
+            </fieldset>
+
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-semibold">Longue durée / autres <span className="font-normal text-muted-foreground">· {money(draftCalc.longue)}</span></legend>
+              <div className="grid grid-cols-3 gap-2">
+                <NumField id="loc" label="Location auto" value={draft.location} onChange={(v) => patch({ location: v })} suffix="$" step="0.01" />
+                <NumField id="ess" label="Essence" value={draft.essence} onChange={(v) => patch({ essence: v })} suffix="$" step="0.01" />
+                <NumField id="hot" label="Hôtel" value={draft.hotel} onChange={(v) => patch({ hotel: v })} suffix="$" step="0.01" />
+                <NumField id="hp" label="Héberg. parenté" value={draft.hebParente} onChange={(v) => patch({ hebParente: v })} suffix="nuit" />
+                <NumField id="ffp" label="Faux frais parenté" value={draft.ffParente} onChange={(v) => patch({ ffParente: v })} suffix="nb" />
+                <NumField id="aut" label="Autres" value={draft.autres} onChange={(v) => patch({ autres: v })} suffix="$" step="0.01" />
+              </div>
+            </fieldset>
+
+            <div className="grid gap-1">
+              <Label htmlFor="rem" className="text-xs font-medium">Remarques</Label>
+              <Textarea id="rem" rows={2} value={draft.remarques} onChange={(ev) => patch({ remarques: ev.target.value })} />
+            </div>
+
+            <div className="flex gap-2">
+              <Button type="submit" className="flex-1"><Save aria-hidden="true" />Enregistrer la journée</Button>
+              <Button type="button" variant="outline" onClick={clearDay} disabled={!entries[selected] && !dirty} aria-label="Effacer la journée"><Trash2 aria-hidden="true" />Effacer</Button>
+            </div>
+          </form>
+        </div>
+        <section aria-labelledby="suivi-titre" className="rounded-2xl border bg-card p-4">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h2 id="suivi-titre" className="text-sm font-semibold">Remboursements {year}</h2>
+            <Button variant="ghost" size="sm" onClick={() => setComptesOpen(true)}><Receipt aria-hidden="true" />Gérer</Button>
+          </div>
+          <dl className="grid gap-1 text-sm">
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-[#9dd099] px-2 py-1.5 text-[#111111]"><dt>Payé</dt><dd className="font-semibold tabular-nums">{money(suivi.paye)}</dd></div>
+            <div className="flex items-center justify-between gap-2 rounded-lg border-2 border-dashed border-[#004990] px-2 py-1"><dt>En attente de paiement</dt><dd className="font-semibold tabular-nums">{money(suivi.attente)}</dd></div>
+            <div className="flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5"><dt>Pas encore réclamé <span className="text-muted-foreground">· {suivi.nLibre} j</span></dt><dd className="font-semibold tabular-nums">{money(suivi.libre)}</dd></div>
+          </dl>
+          <p className="mt-2 text-xs text-muted-foreground">{suivi.dernierPaye ? `Payé jusqu'au ${fromIso(suivi.dernierPaye).toLocaleDateString("fr-CA", { day: "numeric", month: "long", year: "numeric" })}` : "Aucune journée payée cette année"}</p>
+        </section>
+        <section aria-labelledby="taux-titre" className="rounded-2xl border bg-card p-4">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h2 id="taux-titre" className="text-sm font-semibold">Montants alloués <span className="font-normal text-muted-foreground">· en vigueur le {selDate.toLocaleDateString("fr-CA", { day: "numeric", month: "short", year: "numeric" })}</span></h2>
+            <Button variant="ghost" size="sm" onClick={() => setRatesOpen(true)}><Pencil aria-hidden="true" />Modifier</Button>
+          </div>
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
+            {TAUX_LABELS.map(([k, l]) => (
+              <div key={k} className="flex justify-between gap-2 border-b border-dashed py-1 last:border-0">
+                <dt className="text-muted-foreground">{l}</dt>
+                <dd className="font-medium tabular-nums">{k === "km" ? `${tauxJour.km.toLocaleString("fr-CA", { minimumFractionDigits: 2 })} $/km` : money(tauxJour[k])}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      </aside>
+
+      <ComptesSheet open={comptesOpen} onOpenChange={setComptesOpen} comptes={comptes} entries={entries} daily={daily} year={year}
+        onSave={(c) => write((p) => ({ ...p, comptes: p.comptes.some((x) => x.id === c.id) ? p.comptes.map((x) => (x.id === c.id ? c : x)) : [...p.comptes, c] }))}
+        onDelete={(id) => write((p) => ({ ...p, comptes: p.comptes.filter((x) => x.id !== id) }))}
+        onPrint={(c) => setAImprimer(c)} />
+      {aImprimer && createPortal(<RapportImpression compte={aImprimer} entries={entries} settings={settings} daily={daily} />, document.body)}
+      <RatesSheet open={ratesOpen} onOpenChange={setRatesOpen} periodes={settings.tauxPeriodes}
+        onSave={(tp) => { if (write((p) => ({ ...p, settings: { ...p.settings, tauxPeriodes: tp } }))) { toast.success("Montants enregistrés"); setRatesOpen(false) } }} />
+      <SettingsSheet open={settingsOpen} onOpenChange={setSettingsOpen} settings={settings}
+        onSave={(s) => { if (write((p) => ({ ...p, settings: s }))) { toast.success("Paramètres enregistrés"); setSettingsOpen(false) } }} />
+    </div>
+  );
+}
+
+/* ---------- Paramètres ---------- */
+const TAUX_LABELS: [keyof Taux, string][] = [
+  ["km", "Taux au km"], ["dejeuner", "Déjeuner"], ["diner", "Dîner"], ["souper", "Souper"],
+  ["fauxFrais", "Faux frais"], ["hebergementParente", "Hébergement parenté"], ["fauxFraisParente", "Faux frais parenté"],
+];
+function SettingsSheet({ open, onOpenChange, settings, onSave }: { open: boolean; onOpenChange: (o: boolean) => void; settings: Settings; onSave: (s: Settings) => void }) {
+  const [s, setS] = useState(settings);
+  const [newDepot, setNewDepot] = useState("");
+  useEffect(() => { if (open) setS(settings) }, [open, settings]);
+  const charteRows = Object.entries(s.charte).sort((a, b) => a[0].localeCompare(b[0], "fr", { numeric: true }));
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent className="w-full sm:max-w-md">
+        <SheetHeader>
+          <SheetTitle>Paramètres</SheetTitle>
+          <SheetDescription className="sr-only">Profil et charte du domicile</SheetDescription>
+        </SheetHeader>
+        <form className="space-y-6 px-4 pb-6" onSubmit={(ev) => { ev.preventDefault(); onSave(s) }}>
+          <fieldset className="space-y-3">
+            <legend className="text-sm font-semibold">Profil</legend>
+            <div className="grid gap-1"><Label htmlFor="nom" className="text-xs">Nom</Label><Input id="nom" value={s.nom} onChange={(e) => setS({ ...s, nom: e.target.value })} /></div>
+            <div className="grid gap-1">
+              <Label htmlFor="region" className="text-xs">Région (port d'attache)</Label>
+              <Select value={s.region} onValueChange={(v) => setS({ ...s, region: v as Settings["region"] })}>
+                <SelectTrigger id="region" className="w-full"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="Montréal">Montréal · 555 McArthur</SelectItem>
+                  <SelectItem value="Québec">Québec · 6700 Pierre-Bertrand</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </fieldset>
+          <fieldset className="space-y-3">
+            <legend className="text-sm font-semibold">Km du domicile par dépôt</legend>
+            <ul className="divide-y rounded-xl border">
+              {charteRows.length === 0 && <li className="p-3 text-sm text-muted-foreground">Aucun dépôt</li>}
+              {charteRows.map(([code, km]) => (
+                <li key={code} className="flex items-center gap-2 p-2">
+                  <span className="flex-1 text-sm"><span className="font-medium tabular-nums">{code}</span> <span className="text-muted-foreground">· {depotByCode.get(code)?.bureau ?? ""}</span></span>
+                  <Input aria-label={`Km domicile vers ${depotByCode.get(code)?.bureau ?? code}`} type="number" min={0} className="h-8 w-24 tabular-nums" value={String(km)}
+                    onChange={(e) => { const n = parseFloat(e.target.value); setS({ ...s, charte: { ...s.charte, [code]: Number.isFinite(n) ? n : 0 } }) }} />
+                  <Button type="button" variant="ghost" size="icon" aria-label={`Retirer ${depotByCode.get(code)?.bureau ?? code}`}
+                    onClick={() => { const c = { ...s.charte }; delete c[code]; setS({ ...s, charte: c }) }}><X /></Button>
+                </li>
+              ))}
+            </ul>
+            <div className="flex gap-2">
+              <Select value={newDepot} onValueChange={setNewDepot}>
+                <SelectTrigger className="flex-1" aria-label="Dépôt à ajouter"><SelectValue placeholder="Ajouter un dépôt" /></SelectTrigger>
+                <SelectContent className="max-h-72">
+                  {depotsSorted.filter((d) => !(d.code in s.charte)).map((d) => <SelectItem key={d.code} value={d.code}>{d.code} · {d.bureau}</SelectItem>)}
+                </SelectContent>
+              </Select>
+              <Button type="button" variant="outline" disabled={!newDepot} onClick={() => { setS({ ...s, charte: { ...s.charte, [newDepot]: 0 } }); setNewDepot("") }}><Plus aria-hidden="true" />Ajouter</Button>
+            </div>
+          </fieldset>
+          <Button type="submit" className="w-full">Enregistrer les paramètres</Button>
+        </form>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+/* ---------- Montants alloués (périodes datées) ---------- */
+function RatesSheet({ open, onOpenChange, periodes, onSave }: { open: boolean; onOpenChange: (o: boolean) => void; periodes: PeriodeTaux[]; onSave: (p: PeriodeTaux[]) => void }) {
+  const [list, setList] = useState(periodes);
+  useEffect(() => { if (open) setList(periodes) }, [open, periodes]);
+  const dates = list.map((p) => p.debut);
+  const doublon = dates.some((d, i) => dates.indexOf(d) !== i);
+  const invalide = dates.some((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d));
+  const upd = (i: number, p: Partial<PeriodeTaux>) => setList((l) => l.map((x, j) => (j === i ? { ...x, ...p } : x)));
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent className="w-full sm:max-w-lg">
+        <SheetHeader>
+          <SheetTitle>Montants alloués</SheetTitle>
+          <SheetDescription>Chaque journée utilise les montants de la période en vigueur à sa date.</SheetDescription>
+        </SheetHeader>
+        <form className="space-y-4 px-4 pb-6" onSubmit={(ev) => { ev.preventDefault(); if (!doublon && !invalide) onSave([...list].sort((a, b) => a.debut.localeCompare(b.debut))) }}>
+          {list.map((p, i) => (
+            <fieldset key={i} className="space-y-3 rounded-xl border p-3">
+              <legend className="px-1 text-sm font-semibold">Période {i + 1}</legend>
+              <div className="flex items-end gap-2">
+                <div className="grid flex-1 gap-1">
+                  <Label htmlFor={`deb-${i}`} className="text-xs">En vigueur à partir du</Label>
+                  <Input id={`deb-${i}`} type="date" value={p.debut} onChange={(e) => upd(i, { debut: e.target.value })} className="h-9" />
+                </div>
+                {list.length > 1 && (
+                  <Button type="button" variant="ghost" size="sm" onClick={() => setList((l) => l.filter((_, j) => j !== i))}><Trash2 aria-hidden="true" />Retirer</Button>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                {TAUX_LABELS.map(([k, l]) => (
+                  <NumField key={k} id={`t-${i}-${k}`} label={l} step="0.01" suffix={k === "km" ? "$/km" : "$"} value={String(p.taux[k])}
+                    onChange={(v) => { const n = parseFloat(v.replace(",", ".")); upd(i, { taux: { ...p.taux, [k]: Number.isFinite(n) && n >= 0 ? n : 0 } }) }} />
+                ))}
+              </div>
+            </fieldset>
+          ))}
+          {(doublon || invalide) && <p role="alert" className="text-sm font-medium text-destructive">{doublon ? "Deux périodes ont la même date de début." : "Chaque période doit avoir une date de début."}</p>}
+          <Button type="button" variant="outline" className="w-full"
+            onClick={() => setList((l) => { const last = [...l].sort((a, b) => a.debut.localeCompare(b.debut)).at(-1); return [...l, { debut: iso(new Date()), taux: { ...(last?.taux ?? TAUX_DEFAUT) } }] })}>
+            <Plus aria-hidden="true" />Nouvelle période de taux
+          </Button>
+          <Button type="submit" className="w-full" disabled={doublon || invalide}>Enregistrer les montants</Button>
+        </form>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+/* ---------- Comptes de dépenses ---------- */
+const courte = (k: string) => fromIso(k).toLocaleDateString("fr-CA", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+function totalDe(dates: string[], daily: Map<string, Calc>) { return dates.reduce((a, d) => add(a, daily.get(d) ?? ZERO), ZERO) }
+function periodeDe(dates: string[]) {
+  if (!dates.length) return "Aucune journée";
+  const f = (k: string) => fromIso(k).toLocaleDateString("fr-CA", { day: "numeric", month: "short", year: "numeric" });
+  return dates.length === 1 ? f(dates[0]) : `${f(dates[0])} au ${f(dates[dates.length - 1])}`;
+}
+
+function ComptesSheet({ open, onOpenChange, comptes, entries, daily, year, onSave, onDelete, onPrint }: {
+  open: boolean; onOpenChange: (o: boolean) => void; comptes: Compte[]; entries: Record<string, Entry>; daily: Map<string, Calc>; year: number;
+  onSave: (c: Compte) => boolean; onDelete: (id: string) => boolean; onPrint: (c: Compte) => void;
+}) {
+  const [edit, setEdit] = useState<Compte | null>(null);
+  const [du, setDu] = useState(""); const [au, setAu] = useState(""); const [uneDate, setUneDate] = useState("");
+  useEffect(() => { if (!open) setEdit(null) }, [open]);
+
+  const prises = useMemo(() => {
+    const m = new Map<string, string>(); for (const c of comptes) if (c.id !== edit?.id) for (const d of c.dates) m.set(d, c.nom); return m;
+  }, [comptes, edit?.id]);
+  const libres = useMemo(() => Object.keys(entries).filter((k) => !prises.has(k)).sort(), [entries, prises]);
+
+  const nouveau = () => {
+    const premier = libres.find((k) => k.startsWith(String(year))) ?? libres[0] ?? `${year}-01-01`;
+    const today = iso(new Date());
+    setDu(premier); setAu(today > premier ? today : premier); setUneDate("");
+    setEdit({ id: crypto.randomUUID(), nom: `Compte ${comptes.length + 1}`, dates: [], statut: "attente", creeLe: today, payeLe: "" });
+  };
+  const ouvrir = (c: Compte) => { setDu(c.dates[0] ?? ""); setAu(c.dates.at(-1) ?? ""); setUneDate(""); setEdit({ ...c }) };
+
+  const ajouter = (liste: string[]) => {
+    if (!edit) return;
+    const set = new Set(edit.dates); let ajout = 0, deja = 0, vides = 0;
+    for (const k of liste) {
+      if (set.has(k)) continue;
+      if (!entries[k]) { vides++; continue }
+      if (prises.has(k)) { deja++; continue }
+      set.add(k); ajout++;
+    }
+    setEdit({ ...edit, dates: [...set].sort() });
+    const notes = [deja && `${deja} déjà dans un autre compte`, liste.length === 1 && vides && "aucune saisie ce jour-là"].filter(Boolean).join(" · ");
+    if (ajout) toast.success(`${ajout} journée${ajout > 1 ? "s" : ""} ajoutée${ajout > 1 ? "s" : ""}`, notes ? { description: notes } : undefined);
+    else toast.info("Aucune journée ajoutée", { description: notes || "Aucune journée saisie dans cette période." });
+  };
+  const ajouterPeriode = () => {
+    if (!du || !au || du > au) return;
+    const l: string[] = []; for (let d = fromIso(du); d <= fromIso(au); d.setDate(d.getDate() + 1)) l.push(iso(d));
+    ajouter(l);
+  };
+
+  const enregistrer = (c: Compte, msg: string) => { if (onSave(c)) { toast.success(msg); setEdit(c); return true } return false };
+
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
+        <SheetHeader>
+          <SheetTitle>{edit ? (comptes.some((c) => c.id === edit.id) ? edit.nom : "Nouveau compte de dépenses") : "Comptes de dépenses"}</SheetTitle>
+          <SheetDescription>{edit ? "Ajoutez une période et/ou des dates précises. Approuvez lorsque le compte est payé : ses journées deviennent vertes." : "Regroupez vos journées en comptes, suivez ceux qui sont payés et imprimez le rapport."}</SheetDescription>
+        </SheetHeader>
+
+        {!edit ? (
+          <div className="space-y-4 px-4 pb-6">
+            <Button className="w-full" onClick={nouveau}><Plus aria-hidden="true" />Nouveau compte de dépenses</Button>
+            {comptes.length === 0 ? <p className="rounded-xl border border-dashed p-6 text-center text-sm text-muted-foreground">Aucun compte pour l'instant.</p> : (
+              <ul className="space-y-2">
+                {[...comptes].sort((a, b) => (b.dates[0] ?? "").localeCompare(a.dates[0] ?? "")).map((c) => {
+                  const t = totalDe(c.dates, daily); const paye = c.statut === "paye";
+                  return (
+                    <li key={c.id} className={cn("rounded-xl border p-3", paye ? "border-[#9dd099] bg-[#9dd099]/25" : "border-2 border-dashed border-[#004990]")}>
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <p className="font-semibold">{c.nom}</p>
+                          <p className="text-xs text-muted-foreground">{periodeDe(c.dates)} · {c.dates.length} jour{c.dates.length > 1 ? "s" : ""}</p>
+                        </div>
+                        <div className="text-right">
+                          <p className="font-semibold tabular-nums">{money(t.total)}</p>
+                          {paye ? <Badge className="bg-[#9dd099] text-[#111111]">Payé{c.payeLe ? ` le ${fromIso(c.payeLe).toLocaleDateString("fr-CA", { day: "numeric", month: "short", year: "numeric" })}` : ""}</Badge>
+                            : <Badge variant="outline" className="border-[#004990] text-foreground">En attente</Badge>}
+                        </div>
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <Button size="sm" variant="outline" onClick={() => ouvrir(c)}><Pencil aria-hidden="true" />Ouvrir</Button>
+                        {!paye && <Button size="sm" className="bg-[#9dd099] text-[#111111] hover:bg-[#8cc488]" onClick={() => onSave({ ...c, statut: "paye", payeLe: iso(new Date()) }) && toast.success(`${c.nom} marqué payé`)}><CircleCheck aria-hidden="true" />Approuver · payé</Button>}
+                        <Button size="sm" variant="outline" onClick={() => onPrint(c)}><Printer aria-hidden="true" />Imprimer</Button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        ) : (() => {
+          const t = totalDe(edit.dates, daily); const existe = comptes.some((c) => c.id === edit.id); const paye = edit.statut === "paye";
+          return (
+            <div className="space-y-5 px-4 pb-6">
+              <div className="grid gap-1">
+                <Label htmlFor="cpt-nom" className="text-xs">Nom ou numéro du compte</Label>
+                <Input id="cpt-nom" value={edit.nom} onChange={(e) => setEdit({ ...edit, nom: e.target.value })} />
+              </div>
+
+              <fieldset className="space-y-2 rounded-xl border p-3">
+                <legend className="px-1 text-sm font-semibold">Ajouter une période</legend>
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="grid gap-1"><Label htmlFor="cpt-du" className="text-xs">Du</Label><Input id="cpt-du" type="date" className="h-9" value={du} onChange={(e) => setDu(e.target.value)} /></div>
+                  <div className="grid gap-1"><Label htmlFor="cpt-au" className="text-xs">Au</Label><Input id="cpt-au" type="date" className="h-9" value={au} onChange={(e) => setAu(e.target.value)} /></div>
+                  <Button type="button" variant="outline" disabled={!du || !au || du > au} onClick={ajouterPeriode}><Plus aria-hidden="true" />Ajouter la période</Button>
+                </div>
+                <p className="text-xs text-muted-foreground">Seules les journées saisies, et pas déjà dans un autre compte, sont ajoutées.</p>
+              </fieldset>
+              <fieldset className="space-y-2 rounded-xl border p-3">
+                <legend className="px-1 text-sm font-semibold">Ajouter une date précise</legend>
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="grid gap-1"><Label htmlFor="cpt-date" className="text-xs">Date</Label><Input id="cpt-date" type="date" className="h-9" value={uneDate} onChange={(e) => setUneDate(e.target.value)} /></div>
+                  <Button type="button" variant="outline" disabled={!uneDate} onClick={() => ajouter([uneDate])}><Plus aria-hidden="true" />Ajouter la date</Button>
+                </div>
+              </fieldset>
+
+              <div className="overflow-x-auto rounded-xl border">
+                <Table>
+                  <caption className="sr-only">Journées du compte {edit.nom}</caption>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead scope="col">Date</TableHead><TableHead scope="col">Dépôt</TableHead>
+                      <TableHead scope="col" className="text-right">Km</TableHead><TableHead scope="col" className="text-right">Total</TableHead>
+                      <TableHead scope="col"><span className="sr-only">Retirer</span></TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {edit.dates.length === 0 && <TableRow><TableCell colSpan={5} className="py-6 text-center text-muted-foreground">Aucune journée dans ce compte.</TableCell></TableRow>}
+                    {edit.dates.map((d) => { const c = daily.get(d) ?? ZERO; return (
+                      <TableRow key={d}>
+                        <TableHead scope="row" className="font-medium first-letter:uppercase">{courte(d)}</TableHead>
+                        <TableCell>{entries[d]?.depot || "—"}</TableCell>
+                        <TableCell className="text-right tabular-nums">{c.km.toLocaleString("fr-CA")}</TableCell>
+                        <TableCell className="text-right tabular-nums">{money(c.total)}</TableCell>
+                        <TableCell className="w-10"><Button variant="ghost" size="icon" aria-label={`Retirer le ${courte(d)}`} onClick={() => setEdit({ ...edit, dates: edit.dates.filter((x) => x !== d) })}><X /></Button></TableCell>
+                      </TableRow>
+                    ) })}
+                  </TableBody>
+                </Table>
+              </div>
+
+              <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {([["Kilométrage", `${money(t.montantKm)}`, kmFmt(t.km)], ["Subsistance", money(t.subsistance), ""], ["Longue durée / autres", money(t.longue), ""], ["Total", money(t.total), `${edit.dates.length} jour${edit.dates.length > 1 ? "s" : ""}`]] as const).map(([l, v, sub], i) => (
+                  <div key={l} className={cn("rounded-xl border p-2", i === 3 && "border-[#004990] bg-[#004990] text-white")}>
+                    <dt className="text-xs">{l}</dt><dd className="text-lg font-semibold tabular-nums">{v}</dd>{sub && <dd className={cn("text-xs tabular-nums", i === 3 ? "text-white/85" : "text-muted-foreground")}>{sub}</dd>}
+                  </div>
+                ))}
+              </dl>
+
+              <fieldset className={cn("space-y-2 rounded-xl p-3", paye ? "bg-[#9dd099]/30 border border-[#9dd099]" : "border")}>
+                <legend className="px-1 text-sm font-semibold">Paiement</legend>
+                {paye ? (
+                  <div className="flex flex-wrap items-end gap-2">
+                    <div className="grid gap-1"><Label htmlFor="cpt-paye" className="text-xs">Payé le</Label><Input id="cpt-paye" type="date" className="h-9" value={edit.payeLe} onChange={(e) => setEdit({ ...edit, payeLe: e.target.value })} /></div>
+                    <Button type="button" variant="outline" onClick={() => enregistrer({ ...edit, statut: "attente", payeLe: "" }, "Paiement annulé")}><Undo2 aria-hidden="true" />Annuler le paiement</Button>
+                  </div>
+                ) : <p className="text-sm text-muted-foreground">En attente. Approuvez une fois le remboursement reçu : les journées deviendront vertes au calendrier.</p>}
+              </fieldset>
+
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" variant="outline" disabled={!edit.nom.trim()} onClick={() => enregistrer(edit, "Compte enregistré")}><Save aria-hidden="true" />Enregistrer</Button>
+                {!paye && <Button type="button" disabled={!edit.dates.length || !edit.nom.trim()} className="bg-[#9dd099] text-[#111111] hover:bg-[#8cc488]"
+                  onClick={() => enregistrer({ ...edit, statut: "paye", payeLe: iso(new Date()) }, "Compte approuvé : journées marquées payées")}><CircleCheck aria-hidden="true" />Approuver · payé</Button>}
+                <Button type="button" variant="outline" disabled={!edit.dates.length} onClick={() => { if (enregistrer(edit, "Compte enregistré")) onPrint(edit) }}><Printer aria-hidden="true" />Imprimer</Button>
+                <Button type="button" variant="ghost" onClick={() => setEdit(null)}>Retour à la liste</Button>
+                {existe && <Button type="button" variant="ghost" className="ml-auto text-destructive" onClick={() => { if (window.confirm(`Supprimer « ${edit.nom} » ? Les journées redeviendront non réclamées (les saisies sont conservées).`) && onDelete(edit.id)) { toast.success("Compte supprimé"); setEdit(null) } }}><Trash2 aria-hidden="true" />Supprimer</Button>}
+              </div>
+            </div>
+          );
+        })()}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+/* ---------- Rapport imprimable ---------- */
+function RapportImpression({ compte, entries, settings, daily }: { compte: Compte; entries: Record<string, Entry>; settings: Settings; daily: Map<string, Calc> }) {
+  const t = totalDe(compte.dates, daily);
+  const statutLabel = (c: string) => STATUTS.find((s) => s.code === c)?.label ?? c;
+  return (
+    <div id="rapport-impression" lang="fr-CA">
+      <div className="rpt-head">
+        <div><p className="rpt-brand">Postes Canada</p><h1>Déclaration des frais encourus</h1></div>
+        <div className="rpt-meta">
+          <p><b>{compte.nom}</b></p>
+          <p>{settings.nom} · Port d'attache : {settings.region}</p>
+          <p>Période : {periodeDe(compte.dates)}</p>
+          <p>Statut : {compte.statut === "paye" ? `Payé${compte.payeLe ? ` le ${fromIso(compte.payeLe).toLocaleDateString("fr-CA")}` : ""}` : "En attente de paiement"}</p>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Date</th><th>Dépôt</th><th>Statut</th><th>Km</th><th>Kilométrage</th><th>Repas / faux frais</th><th>Longue durée / autres</th><th>Total</th><th>Remarques</th></tr>
+        </thead>
+        <tbody>
+          {compte.dates.map((d) => { const e = entries[d]; const c = daily.get(d) ?? ZERO; const dep = e ? depotByCode.get(e.depot) : undefined;
+            const repas = e ? [e.dejeuner && "Déj.", e.diner && "Dîn.", e.souper && "Soup.", e.fauxFrais && "FF"].filter(Boolean).join(", ") : "";
+            return (
+              <tr key={d}>
+                <td>{courte(d)}</td><td>{e?.depot ? `${e.depot}${dep ? ` ${dep.bureau}` : ""}` : "—"}</td><td>{e?.statut ? statutLabel(e.statut) : "—"}</td>
+                <td className="n">{c.km.toLocaleString("fr-CA")}</td><td className="n">{money(c.montantKm)}</td>
+                <td className="n">{money(c.subsistance)}{repas ? <small> ({repas})</small> : null}</td><td className="n">{money(c.longue)}</td>
+                <td className="n"><b>{money(c.total)}</b></td><td>{e?.remarques ?? ""}</td>
+              </tr>
+            ) })}
+        </tbody>
+        <tfoot>
+          <tr><th colSpan={3}>Total · {compte.dates.length} jour{compte.dates.length > 1 ? "s" : ""}</th><td className="n">{t.km.toLocaleString("fr-CA")}</td><td className="n">{money(t.montantKm)}</td><td className="n">{money(t.subsistance)}</td><td className="n">{money(t.longue)}</td><td className="n"><b>{money(t.total)}</b></td><td /></tr>
+        </tfoot>
+      </table>
+      <div className="rpt-sign"><p>Signature de l'employé</p><p>Signature du gestionnaire</p></div>
+      <p className="rpt-foot">Imprimé le {new Date().toLocaleDateString("fr-CA", { day: "numeric", month: "long", year: "numeric" })}</p>
+    </div>
+  );
+}
