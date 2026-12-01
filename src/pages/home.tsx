@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { doc, onSnapshot, serverTimestamp, setDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
-import { BadgeDollarSign, ChevronLeft, ChevronRight, Pencil, Save, Settings2, Trash2, TriangleAlert, Plus, X, Receipt, Printer, CircleCheck, Undo2, Cloud, CloudOff, LoaderCircle, Upload } from "lucide-react";
+import { BadgeDollarSign, ChevronLeft, ChevronRight, Pencil, Save, Settings2, Trash2, TriangleAlert, Plus, X, Receipt, Printer, CircleCheck, Undo2, Cloud, CloudOff, LoaderCircle, Upload, Copy, CalendarCheck, Layers } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -26,6 +26,8 @@ interface Entry {
   location: number; essence: number; hotel: number;
   hebParente: number; ffParente: number; autres: number;
   remarques: string;
+  /** Identifiant de série : journées créées par « Copier sur d'autres dates ». */
+  serie?: string;
 }
 interface PeriodeTaux { debut: string; taux: Taux }
 interface Settings { nom: string; region: "Montréal" | "Québec"; tauxPeriodes: PeriodeTaux[]; charte: Record<string, number> }
@@ -55,6 +57,7 @@ function normEntry(v: unknown): Entry | null {
     location: num(o.location), essence: num(o.essence), hotel: num(o.hotel),
     hebParente: num(o.hebParente), ffParente: num(o.ffParente), autres: num(o.autres),
     remarques: typeof o.remarques === "string" ? o.remarques : "",
+    ...(typeof o.serie === "string" && o.serie ? { serie: o.serie } : {}),
   };
 }
 function lireTaux(v: unknown): Taux {
@@ -160,7 +163,8 @@ function fromDraft(d: Draft): Entry {
   for (const f of NUM_FIELDS) { const v = parseFloat(String(d[f]).replace(",", ".")); e[f] = Number.isFinite(v) && v >= 0 ? v : 0 }
   return e;
 }
-const isEmpty = (e: Entry) => JSON.stringify(e) === JSON.stringify(EMPTY_ENTRY);
+const sansSerie = (e: Entry): Entry => { const { serie: _s, ...r } = e; void _s; return r };
+const isEmpty = (e: Entry) => JSON.stringify(sansSerie(e)) === JSON.stringify(EMPTY_ENTRY);
 
 /* ---------- Composants ---------- */
 function NumField({ id, label, value, onChange, suffix, step = "1" }: { id: string; label: string; value: string; onChange: (v: string) => void; suffix?: string; step?: string }) {
@@ -207,9 +211,12 @@ export function HomePage({ uid }: { uid: string }) {
   const [sync, setSync] = useState<"ok" | "enregistrement" | "horsligne">("ok");
   const [enLigne, setEnLigne] = useState(() => navigator.onLine);
   const docRef = useMemo(() => doc(db, "utilisateurs", uid), [uid]);
-  const [year, setYear] = useState(2027);
   const todayIso = iso(new Date());
-  const [selected, setSelected] = useState(() => (todayIso.startsWith("2027") ? todayIso : "2027-01-04"));
+  const [year, setYear] = useState(() => new Date().getFullYear());
+  const [selected, setSelected] = useState(todayIso);
+  const [copieOpen, setCopieOpen] = useState(false);
+  /** Choix demandé quand on enregistre ou efface une journée qui fait partie d'une série. */
+  const [choix, setChoix] = useState<null | "enregistrer" | "effacer">(null);
   const [draft, setDraft] = useState<Draft>(() => toDraft(undefined));
   const [dirty, setDirty] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -286,28 +293,77 @@ export function HomePage({ uid }: { uid: string }) {
 
   const selectDay = (d: string) => {
     if (dirty && !window.confirm("Les modifications de cette journée ne sont pas enregistrées. Continuer quand même ?")) return;
-    setSelected(d); setDraft(toDraft(entries[d])); setDirty(false);
+    setSelected(d); setDraft(toDraft(entries[d])); setDirty(false); setChoix(null);
     if (window.matchMedia("(max-width: 1023px)").matches) editorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
   const changeYear = (y: number) => {
     if (dirty && !window.confirm("Les modifications de cette journée ne sont pas enregistrées. Continuer quand même ?")) return;
     const k = iso(new Date(y, selDate.getMonth(), Math.min(selDate.getDate(), new Date(y, selDate.getMonth() + 1, 0).getDate())));
-    setYear(y); setSelected(k); setDraft(toDraft(entries[k])); setDirty(false);
+    setYear(y); setSelected(k); setDraft(toDraft(entries[k])); setDirty(false); setChoix(null);
+  };
+  const allerAujourdhui = () => {
+    if (dirty && !window.confirm("Les modifications de cette journée ne sont pas enregistrées. Continuer quand même ?")) return;
+    setYear(new Date().getFullYear()); setSelected(todayIso); setDraft(toDraft(entries[todayIso])); setDirty(false); setChoix(null);
   };
   const patch = (p: Partial<Draft>) => { setDraft((d) => ({ ...d, ...p })); setDirty(true) };
 
-  const save = () => {
-    const e = fromDraft(draft);
+  /* Séries (journées copiées) */
+  const serieSel = entries[selected]?.serie;
+  const serieDates = useMemo(() => (serieSel ? Object.keys(entries).filter((k) => entries[k].serie === serieSel).sort() : []), [entries, serieSel]);
+  const enSerie = serieDates.length > 1;
+  const datesDeSerie = (p: Payload, sid: string) => Object.keys(p.entries).filter((k) => p.entries[k].serie === sid);
+
+  /** Enregistre seulement la journée choisie (elle sort de sa série). */
+  const saveOne = () => {
+    const e = sansSerie(fromDraft(draft));
     const ok = write((p) => {
       const nextEntries = { ...p.entries };
-      if (isEmpty(e)) delete nextEntries[selected]; else nextEntries[selected] = e;
+      if (isEmpty(e)) delete nextEntries[selected]; else nextEntries[selected] = enSerie ? e : { ...e, ...(serieSel ? { serie: serieSel } : {}) };
       return { ...p, entries: nextEntries };
     });
-    if (ok) { setDirty(false); toast.success("Enregistré", { description: longDate(fromIso(selected)) }) }
+    if (ok) { setDirty(false); setChoix(null); toast.success("Enregistré", { description: enSerie ? `${longDate(fromIso(selected))} · retirée de la série` : longDate(fromIso(selected)) }) }
   };
-  const clearDay = () => {
+  /** Applique la saisie à toutes les journées de la série. */
+  const saveAll = () => {
+    if (!serieSel) return;
+    const e = sansSerie(fromDraft(draft)); let n = 0;
+    const ok = write((p) => {
+      const nextEntries = { ...p.entries };
+      for (const k of datesDeSerie(p, serieSel)) { n++; if (isEmpty(e)) delete nextEntries[k]; else nextEntries[k] = { ...e, serie: serieSel } }
+      return { ...p, entries: nextEntries };
+    });
+    if (ok) { setDirty(false); setChoix(null); toast.success(`${n} journées modifiées`, { description: "Toute la série a été mise à jour." }) }
+  };
+  const save = () => { if (enSerie) setChoix("enregistrer"); else saveOne() };
+  const clearOne = () => {
     const ok = write((p) => { const n = { ...p.entries }; delete n[selected]; return { ...p, entries: n } });
-    if (ok) { setDraft(toDraft(undefined)); setDirty(false); toast.success("Journée effacée") }
+    if (ok) { setDraft(toDraft(undefined)); setDirty(false); setChoix(null); toast.success("Journée effacée") }
+  };
+  const clearAll = () => {
+    if (!serieSel) return; let n = 0;
+    const ok = write((p) => { const x = { ...p.entries }; for (const k of datesDeSerie(p, serieSel)) { delete x[k]; n++ } return { ...p, entries: x } });
+    if (ok) { setDraft(toDraft(undefined)); setDirty(false); setChoix(null); toast.success(`${n} journées effacées`, { description: "Toute la série a été effacée." }) }
+  };
+  const clearDay = () => { if (enSerie) setChoix("effacer"); else clearOne() };
+  /** Copie la saisie en cours sur la journée choisie et sur d'autres dates (même série). */
+  const copier = (dates: string[], remplacer: boolean) => {
+    const base = sansSerie(fromDraft(draft));
+    if (isEmpty(base)) return;
+    const sid = !dirty && serieSel ? serieSel : crypto.randomUUID();
+    let copiees = 0, ignorees = 0;
+    const ok = write((p) => {
+      const n = { ...p.entries, [selected]: { ...base, serie: sid } };
+      for (const k of dates) {
+        if (k === selected) continue;
+        if (p.entries[k] && !remplacer) { ignorees++; continue }
+        n[k] = { ...base, serie: sid }; copiees++;
+      }
+      return { ...p, entries: n };
+    });
+    if (ok) {
+      setDirty(false); setCopieOpen(false); setChoix(null);
+      toast.success(`Copiée sur ${copiees} journée${copiees > 1 ? "s" : ""}`, { description: ignorees ? `${ignorees} journée(s) déjà saisie(s) conservée(s).` : "Les journées copiées forment une série." });
+    }
   };
 
   /* Agrégats */
@@ -390,6 +446,7 @@ export function HomePage({ uid }: { uid: string }) {
             <Button variant="ghost" size="icon" aria-label="Année précédente" onClick={() => changeYear(year - 1)}><ChevronLeft /></Button>
             <h1 id="annee-titre" className="text-2xl font-semibold tabular-nums tracking-tight">{year}</h1>
             <Button variant="ghost" size="icon" aria-label="Année suivante" onClick={() => changeYear(year + 1)}><ChevronRight /></Button>
+            <Button variant="outline" size="sm" className="ml-1 border-[#f5b400] bg-[#ffe680] text-[#111111] hover:bg-[#ffd84d]" onClick={allerAujourdhui}><CalendarCheck aria-hidden="true" />Aujourd'hui</Button>
           </div>
           <div className="text-sm"><span className="font-semibold tabular-nums">{money(yearTotals.total)}</span> <span className="text-muted-foreground">· {kmFmt(yearTotals.km)} · {yearDays} jour{yearDays > 1 ? "s" : ""} saisis</span></div>
           <div className="ml-auto flex items-center gap-2">
@@ -422,6 +479,8 @@ export function HomePage({ uid }: { uid: string }) {
               <span className="ml-3 inline-flex items-center gap-1"><span className="size-3.5 rounded-[4px] border bg-[#9dd099]" aria-hidden="true" />Payé</span>
               <span className="ml-2 inline-flex items-center gap-1"><span className="size-3.5 rounded-[4px] border-2 border-dashed border-[#004990]" aria-hidden="true" />En attente</span>
               <span className="ml-2 inline-flex items-center gap-1"><span className="size-0 border-l-[6px] border-t-[6px] border-l-transparent border-t-[#ca261a]" aria-hidden="true" />Férié</span>
+              <span className="ml-2 inline-flex items-center gap-1"><span className="size-3.5 rounded-[4px] border-2 border-[#b07d00] bg-[#ffd84d]" aria-hidden="true" />Aujourd'hui</span>
+              <span className="ml-2 inline-flex items-center gap-1"><span className="relative size-3.5 rounded-[4px] border bg-card" aria-hidden="true"><span className="absolute bottom-0.5 left-1/2 h-0.5 w-2 -translate-x-1/2 rounded-full bg-foreground" /></span>Série copiée</span>
             </span>
           </figcaption>
           <div className="grid gap-x-5 gap-y-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
@@ -440,14 +499,18 @@ export function HomePage({ uid }: { uid: string }) {
                     {Array.from({ length: days }, (_, di) => {
                       const d = new Date(year, mi, di + 1); const k = iso(d); const c = daily.get(k); const b = bucket(c?.total ?? 0);
                       const fer = ferie(k); const we = d.getDay() === 0 || d.getDay() === 6; const isSel = k === selected;
-                      const cp = compteParDate.get(k); const paye = cp?.statut === "paye";
+                      const cp = compteParDate.get(k); const paye = cp?.statut === "paye"; const auj = k === todayIso;
+                      const serie = entries[k]?.serie;
                       return (
                         <button key={k} type="button" onClick={() => selectDay(k)} aria-pressed={isSel}
-                          aria-label={`${longDate(d)}${fer ? `, férié : ${fer.nom}${fer.reporte ? " (reporté)" : ""}` : ""}${c ? `, ${money(c.total)}, ${kmFmt(c.km)}` : ", aucune saisie"}${cp ? (paye ? `, payé (${cp.nom})` : `, en attente de paiement (${cp.nom})`) : ""}`}
+                          aria-label={`${auj ? "Aujourd'hui, " : ""}${longDate(d)}${fer ? `, férié : ${fer.nom}${fer.reporte ? " (reporté)" : ""}` : ""}${c ? `, ${money(c.total)}, ${kmFmt(c.km)}` : ", aucune saisie"}${cp ? (paye ? `, payé (${cp.nom})` : `, en attente de paiement (${cp.nom})`) : ""}${serie ? ", série copiée" : ""}`}
                           className={cn("relative aspect-square rounded-md border text-[11px] tabular-nums transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1",
                             paye ? "bg-[#9dd099] text-[#111111]" : cn(HEAT[b], b === 0 && we && "bg-muted"), cp && !paye && "border-2 border-dashed border-[#004990]", c && "font-bold underline decoration-2 underline-offset-2",
-                            isSel && "ring-2 ring-[#ca261a] ring-offset-1 ring-offset-card", k === todayIso && "border-foreground")}>
+                            isSel && "ring-2 ring-[#ca261a] ring-offset-1 ring-offset-card",
+                            auj && "border-2 border-solid border-[#b07d00] bg-[#ffd84d] text-[#111111] font-extrabold")}
+                          aria-current={auj ? "date" : undefined}>
                           {di + 1}
+                          {serie && <span className="absolute bottom-0.5 left-1/2 h-0.5 w-2 -translate-x-1/2 rounded-full bg-current" aria-hidden="true" />}
                           {fer && <span className="absolute right-0 top-0 size-0 rounded-tr-md border-l-[7px] border-t-[7px] border-l-transparent border-t-[#ca261a]" aria-hidden="true" />}
                         </button>
                       );
@@ -530,6 +593,8 @@ export function HomePage({ uid }: { uid: string }) {
             <div>
               <h2 className="text-base font-semibold first-letter:uppercase">{longDate(selDate)}</h2>
               <div className="mt-1 flex flex-wrap gap-1.5">
+                {selected === todayIso && <Badge className="border border-[#b07d00] bg-[#ffd84d] text-[#111111]">Aujourd'hui</Badge>}
+                {enSerie && <Badge variant="outline" className="gap-1 text-foreground"><Layers aria-hidden="true" />Série · {serieDates.length} journées</Badge>}
                 {holiday && <Badge className="bg-[#ca261a] text-white">Férié · {holiday.nom}{holiday.reporte ? ` (reporté du ${fromIso(holiday.dateOrigine).toLocaleDateString("fr-CA", { day: "numeric", month: "long" })})` : ""}</Badge>}
                 {weekend && <Badge variant="secondary">Fin de semaine</Badge>}
                 {compteParDate.get(selected) && (compteParDate.get(selected)!.statut === "paye"
@@ -609,10 +674,33 @@ export function HomePage({ uid }: { uid: string }) {
               <Textarea id="rem" rows={2} value={draft.remarques} onChange={(ev) => patch({ remarques: ev.target.value })} />
             </div>
 
-            <div className="flex gap-2">
-              <Button type="submit" className="flex-1"><Save aria-hidden="true" />Enregistrer la journée</Button>
-              <Button type="button" variant="outline" onClick={clearDay} disabled={!entries[selected] && !dirty} aria-label="Effacer la journée"><Trash2 aria-hidden="true" />Effacer</Button>
-            </div>
+            {choix ? (
+              <div role="group" aria-labelledby="choix-titre" className="space-y-2 rounded-xl border-2 border-[#004990] bg-[#e5eff9] p-3 text-[#111111]">
+                <p id="choix-titre" className="text-sm font-semibold">
+                  {choix === "enregistrer" ? "Cette journée fait partie d'une série copiée. Que veux-tu modifier ?" : "Cette journée fait partie d'une série copiée. Que veux-tu effacer ?"}
+                </p>
+                <p className="text-xs">Série de {serieDates.length} journées : {periodeDe(serieDates)}.{serieDates.some((d) => compteParDate.get(d)?.statut === "paye") ? " Attention : certaines sont déjà payées." : ""}</p>
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-1">
+                  <Button type="button" variant="outline" className="bg-white" onClick={choix === "enregistrer" ? saveOne : clearOne}>
+                    {choix === "enregistrer" ? <Save aria-hidden="true" /> : <Trash2 aria-hidden="true" />}Seulement cette journée
+                  </Button>
+                  <Button type="button" onClick={choix === "enregistrer" ? saveAll : clearAll}>
+                    <Layers aria-hidden="true" />{choix === "enregistrer" ? "Modifier" : "Effacer"} les {serieDates.length} journées de la série
+                  </Button>
+                </div>
+                <Button type="button" variant="ghost" size="sm" className="w-full" onClick={() => setChoix(null)}>Annuler</Button>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex gap-2">
+                  <Button type="submit" className="flex-1"><Save aria-hidden="true" />Enregistrer la journée</Button>
+                  <Button type="button" variant="outline" onClick={clearDay} disabled={!entries[selected] && !dirty} aria-label="Effacer la journée"><Trash2 aria-hidden="true" />Effacer</Button>
+                </div>
+                <Button type="button" variant="outline" className="w-full" disabled={isEmpty(fromDraft(draft))} onClick={() => setCopieOpen(true)}>
+                  <Copy aria-hidden="true" />Copier sur d'autres dates
+                </Button>
+              </div>
+            )}
           </form>
         </div>
         <section aria-labelledby="suivi-titre" className="rounded-2xl border bg-card p-4">
@@ -643,6 +731,7 @@ export function HomePage({ uid }: { uid: string }) {
         </section>
       </aside>
 
+      <CopieSheet open={copieOpen} onOpenChange={setCopieOpen} source={selected} entries={entries} total={draftCalc.total} onConfirm={copier} />
       <ComptesSheet open={comptesOpen} onOpenChange={setComptesOpen} comptes={comptes} entries={entries} daily={daily} year={year}
         onSave={(c) => write((p) => ({ ...p, comptes: p.comptes.some((x) => x.id === c.id) ? p.comptes.map((x) => (x.id === c.id ? c : x)) : [...p.comptes, c] }))}
         onDelete={(id) => write((p) => ({ ...p, comptes: p.comptes.filter((x) => x.id !== id) }))}
@@ -653,6 +742,108 @@ export function HomePage({ uid }: { uid: string }) {
       <SettingsSheet open={settingsOpen} onOpenChange={setSettingsOpen} settings={settings}
         onSave={(s) => { if (write((p) => ({ ...p, settings: s }))) { toast.success("Paramètres enregistrés"); setSettingsOpen(false) } }} />
     </div>
+  );
+}
+
+/* ---------- Copier une dépense sur plusieurs dates ---------- */
+const JOURS_SEMAINE: [number, string, string][] = [[1, "L", "Lundi"], [2, "M", "Mardi"], [3, "M", "Mercredi"], [4, "J", "Jeudi"], [5, "V", "Vendredi"], [6, "S", "Samedi"], [0, "D", "Dimanche"]];
+function CopieSheet({ open, onOpenChange, source, entries, total, onConfirm }: {
+  open: boolean; onOpenChange: (o: boolean) => void; source: string; entries: Record<string, Entry>; total: number;
+  onConfirm: (dates: string[], remplacer: boolean) => void;
+}) {
+  const [du, setDu] = useState(""); const [au, setAu] = useState("");
+  const [jours, setJours] = useState<number[]>([1, 2, 3, 4, 5]);
+  const [sansFeries, setSansFeries] = useState(true);
+  const [remplacer, setRemplacer] = useState(false);
+  const [exclues, setExclues] = useState<Set<string>>(new Set());
+  const [extra, setExtra] = useState<string[]>([]); const [uneDate, setUneDate] = useState("");
+  useEffect(() => {
+    if (!open) return;
+    const s = fromIso(source); const lendemain = new Date(s); lendemain.setDate(s.getDate() + 1);
+    const fin = new Date(s.getFullYear(), s.getMonth() + 1, 0);
+    setDu(iso(lendemain)); setAu(iso(fin < lendemain ? lendemain : fin));
+    const j = s.getDay(); setJours(j >= 1 && j <= 5 ? [1, 2, 3, 4, 5] : [j]);
+    setSansFeries(true); setRemplacer(false); setExclues(new Set()); setExtra([]); setUneDate("");
+  }, [open, source]);
+
+  const trop = !!du && !!au && (fromIso(au).getTime() - fromIso(du).getTime()) / 86400000 > 366;
+  const candidates = useMemo(() => {
+    const set = new Set<string>();
+    if (du && au && du <= au && !trop) for (let d = fromIso(du); d <= fromIso(au); d.setDate(d.getDate() + 1)) {
+      const k = iso(d); if (!jours.includes(d.getDay())) continue; if (sansFeries && ferie(k)) continue; set.add(k);
+    }
+    for (const k of extra) set.add(k);
+    set.delete(source);
+    return [...set].sort();
+  }, [du, au, jours, sansFeries, extra, source, trop]);
+  const choisies = candidates.filter((k) => !exclues.has(k));
+  const dejaSaisies = choisies.filter((k) => entries[k]);
+  const nbCopie = remplacer ? choisies.length : choisies.length - dejaSaisies.length;
+  const basculer = (k: string) => setExclues((s) => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n });
+
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent className="w-full overflow-y-auto sm:max-w-lg">
+        <SheetHeader>
+          <SheetTitle>Copier sur d'autres dates</SheetTitle>
+          <SheetDescription>La saisie du {courte(source)} ({money(total)}) sera copiée telle quelle. Les journées copiées forment une série : plus tard, tu pourras modifier une seule journée ou toute la série.</SheetDescription>
+        </SheetHeader>
+        <form className="space-y-5 px-4 pb-6" onSubmit={(ev) => { ev.preventDefault(); if (nbCopie > 0) onConfirm(choisies, remplacer) }}>
+          <fieldset className="space-y-3 rounded-xl border p-3">
+            <legend className="px-1 text-sm font-semibold">Période</legend>
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="grid gap-1"><Label htmlFor="cp-du" className="text-xs">Du</Label><Input id="cp-du" type="date" className="h-9" value={du} onChange={(e) => setDu(e.target.value)} /></div>
+              <div className="grid gap-1"><Label htmlFor="cp-au" className="text-xs">Au</Label><Input id="cp-au" type="date" className="h-9" value={au} onChange={(e) => setAu(e.target.value)} /></div>
+            </div>
+            {trop && <p role="alert" className="text-xs font-medium text-destructive">La période ne peut pas dépasser un an.</p>}
+            <div role="group" aria-label="Jours de la semaine" className="flex flex-wrap gap-1.5">
+              {JOURS_SEMAINE.map(([j, court, long]) => {
+                const on = jours.includes(j);
+                return (
+                  <button key={j} type="button" aria-pressed={on} aria-label={long} title={long}
+                    onClick={() => setJours((l) => (on ? l.filter((x) => x !== j) : [...l, j]))}
+                    className={cn("size-9 rounded-full border text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", on ? "border-primary bg-primary text-primary-foreground" : "bg-card hover:bg-muted")}>{court}</button>
+                );
+              })}
+            </div>
+            <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="size-4 accent-[#004990]" checked={sansFeries} onChange={(e) => setSansFeries(e.target.checked)} />Sauter les jours fériés</label>
+          </fieldset>
+
+          <fieldset className="space-y-2 rounded-xl border p-3">
+            <legend className="px-1 text-sm font-semibold">Ajouter une date précise</legend>
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="grid gap-1"><Label htmlFor="cp-date" className="text-xs">Date</Label><Input id="cp-date" type="date" className="h-9" value={uneDate} onChange={(e) => setUneDate(e.target.value)} /></div>
+              <Button type="button" variant="outline" disabled={!uneDate || uneDate === source} onClick={() => { setExtra((l) => (l.includes(uneDate) ? l : [...l, uneDate])); setExclues((s) => { const n = new Set(s); n.delete(uneDate); return n }); setUneDate("") }}><Plus aria-hidden="true" />Ajouter</Button>
+            </div>
+          </fieldset>
+
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-semibold">Dates choisies <span className="font-normal text-muted-foreground">· {choisies.length} sur {candidates.length} (clique une date pour la retirer)</span></legend>
+            {candidates.length === 0 ? <p className="rounded-xl border border-dashed p-4 text-center text-sm text-muted-foreground">Aucune date dans cette période.</p> : (
+              <ul className="flex max-h-64 flex-wrap gap-1.5 overflow-y-auto rounded-xl border p-2">
+                {candidates.map((k) => { const on = !exclues.has(k); const deja = !!entries[k]; return (
+                  <li key={k}>
+                    <button type="button" aria-pressed={on} onClick={() => basculer(k)}
+                      className={cn("rounded-lg border px-2 py-1 text-xs tabular-nums first-letter:uppercase focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        on ? "border-[#004990] bg-[#e5eff9] text-[#111111]" : "bg-card text-muted-foreground line-through", deja && on && "border-dashed border-[#b07d00]")}>
+                      {courte(k)}{deja ? " · déjà saisie" : ""}
+                    </button>
+                  </li>
+                ) })}
+              </ul>
+            )}
+            {dejaSaisies.length > 0 && (
+              <label className="flex items-start gap-2 rounded-xl border border-[#b07d00] bg-[#fff6d6] p-2 text-sm text-[#111111]">
+                <input type="checkbox" className="mt-0.5 size-4 accent-[#004990]" checked={remplacer} onChange={(e) => setRemplacer(e.target.checked)} />
+                <span>Remplacer les {dejaSaisies.length} journée(s) déjà saisie(s). Sinon, elles sont conservées telles quelles.</span>
+              </label>
+            )}
+          </fieldset>
+
+          <Button type="submit" className="w-full" disabled={nbCopie <= 0}><Copy aria-hidden="true" />Copier sur {nbCopie} journée{nbCopie > 1 ? "s" : ""}</Button>
+        </form>
+      </SheetContent>
+    </Sheet>
   );
 }
 
