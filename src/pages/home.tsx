@@ -23,6 +23,8 @@ import {
 interface Entry {
   depot: string; statut: string;
   trajetsPA: number; trajetsDom: number; kmAutre: number;
+  /** Km de l'aller (départ → dépôt) et du retour (dépôt → retour), remplis par le calcul ou à la main. */
+  kmAller: number; kmRetour: number;
   dejeuner: boolean; diner: boolean; souper: boolean; fauxFrais: boolean;
   location: number; essence: number; hotel: number;
   hebParente: number; ffParente: number; autres: number;
@@ -30,8 +32,8 @@ interface Entry {
   /** Identifiant de série : journées créées par « Copier sur d'autres dates ». */
   serie?: string;
   /** Trajet : point de départ et de retour (bureau chef ou domicile). */
-  depart?: Origine; retour?: Origine; retourManuel?: boolean;
-  /** Km retenus : charte (par défaut) ou distance calculée (aller + retour). */
+  depart?: Origine; retour?: Origine; retourManuel?: boolean; kmManuel?: boolean;
+  /** Ancien mode (v4) : conservé pour lire les journées déjà saisies. */
   kmSource?: "charte" | "calcule"; kmCalcule?: number;
 }
 type Origine = "chef" | "domicile";
@@ -49,7 +51,7 @@ const MIGRE_KEY = `cpc:migre-nuage`;
 const RESUME_KEY = "cpc:resume";
 const DEFAULT_SETTINGS: Settings = { nom: "", region: "Montréal", tauxPeriodes: [{ debut: "2000-01-01", taux: TAUX_2026 }, { debut: "2027-01-01", taux: TAUX_DEFAUT }], charte: CHARTE_AGENT_DEFAUT, domicile: "", bureauChef: "" };
 const EMPTY_ENTRY: Entry = {
-  depot: "", statut: "", trajetsPA: 0, trajetsDom: 0, kmAutre: 0, dejeuner: false, diner: false, souper: false, fauxFrais: false,
+  depot: "", statut: "", trajetsPA: 0, trajetsDom: 0, kmAutre: 0, kmAller: 0, kmRetour: 0, dejeuner: false, diner: false, souper: false, fauxFrais: false,
   location: 0, essence: 0, hotel: 0, hebParente: 0, ffParente: 0, autres: 0, remarques: "",
 };
 
@@ -59,7 +61,7 @@ function normEntry(v: unknown): Entry | null {
   const o = v as Record<string, unknown>;
   return {
     depot: typeof o.depot === "string" ? o.depot : "", statut: typeof o.statut === "string" ? o.statut : "",
-    trajetsPA: num(o.trajetsPA), trajetsDom: num(o.trajetsDom), kmAutre: num(o.kmAutre),
+    trajetsPA: num(o.trajetsPA), trajetsDom: num(o.trajetsDom), kmAutre: num(o.kmAutre), kmAller: num(o.kmAller), kmRetour: num(o.kmRetour),
     dejeuner: o.dejeuner === true, diner: o.diner === true, souper: o.souper === true, fauxFrais: o.fauxFrais === true,
     location: num(o.location), essence: num(o.essence), hotel: num(o.hotel),
     hebParente: num(o.hebParente), ffParente: num(o.ffParente), autres: num(o.autres),
@@ -68,6 +70,7 @@ function normEntry(v: unknown): Entry | null {
     ...(o.depart === "chef" || o.depart === "domicile" ? { depart: o.depart } : {}),
     ...(o.retour === "chef" || o.retour === "domicile" ? { retour: o.retour } : {}),
     ...(o.retourManuel === true ? { retourManuel: true } : {}),
+    ...(o.kmManuel === true ? { kmManuel: true } : {}),
     ...(o.kmSource === "calcule" ? { kmSource: "calcule" as const, kmCalcule: num(o.kmCalcule) } : {}),
   };
 }
@@ -152,10 +155,13 @@ interface Calc { km: number; montantKm: number; subsistance: number; longue: num
 const ZERO: Calc = { km: 0, montantKm: 0, subsistance: 0, longue: 0, total: 0 };
 function chartKm(d: Depot | undefined, region: Settings["region"]) { return d ? num(region === "Montréal" ? d.kmMtl : d.kmQc) : 0 }
 function kmCharte(e: Entry, s: Settings) { return chartKm(depotByCode.get(e.depot), s.region) * e.trajetsPA + num(s.charte[e.depot]) * e.trajetsDom }
+/** Km du trajet : aller + retour ; les anciennes journées gardent leurs trajets de la charte. */
+const trajetSaisi = (e: Pick<Entry, "kmAller" | "kmRetour">) => e.kmAller > 0 || e.kmRetour > 0;
+function kmTrajet(e: Entry, s: Settings) { return trajetSaisi(e) ? e.kmAller + e.kmRetour : e.kmSource === "calcule" ? num(e.kmCalcule) : kmCharte(e, s) }
 function calc(e: Entry | undefined, s: Settings, date: string): Calc {
   if (!e) return ZERO;
   const t = tauxPour(date, s);
-  const km = (e.kmSource === "calcule" ? num(e.kmCalcule) : kmCharte(e, s)) + e.kmAutre;
+  const km = kmTrajet(e, s) + e.kmAutre;
   const montantKm = km * t.km;
   const subsistance = (e.dejeuner ? t.dejeuner : 0) + (e.diner ? t.diner : 0) + (e.souper ? t.souper : 0) + (e.fauxFrais ? t.fauxFrais : 0);
   const longue = e.location + e.essence + e.hotel + e.hebParente * t.hebergementParente + e.ffParente * t.fauxFraisParente + e.autres;
@@ -164,9 +170,9 @@ function calc(e: Entry | undefined, s: Settings, date: string): Calc {
 function add(a: Calc, b: Calc): Calc { return { km: a.km + b.km, montantKm: a.montantKm + b.montantKm, subsistance: a.subsistance + b.subsistance, longue: a.longue + b.longue, total: a.total + b.total } }
 
 /* ---------- Brouillon du formulaire ---------- */
-type Draft = Omit<Entry, "trajetsPA" | "trajetsDom" | "kmAutre" | "location" | "essence" | "hotel" | "hebParente" | "ffParente" | "autres"> &
-  Record<"trajetsPA" | "trajetsDom" | "kmAutre" | "location" | "essence" | "hotel" | "hebParente" | "ffParente" | "autres", string>;
-const NUM_FIELDS = ["trajetsPA", "trajetsDom", "kmAutre", "location", "essence", "hotel", "hebParente", "ffParente", "autres"] as const;
+const NUM_FIELDS = ["trajetsPA", "trajetsDom", "kmAutre", "kmAller", "kmRetour", "location", "essence", "hotel", "hebParente", "ffParente", "autres"] as const;
+type NumField = (typeof NUM_FIELDS)[number];
+type Draft = Omit<Entry, NumField> & Record<NumField, string>;
 function toDraft(e: Entry | undefined): Draft {
   const x = e ?? EMPTY_ENTRY; const d = { ...x } as unknown as Draft;
   for (const f of NUM_FIELDS) d[f] = x[f] ? String(x[f]) : "";
@@ -207,8 +213,8 @@ function Chip({ pressed, onClick, children, sub }: { pressed: boolean; onClick: 
 
 /* ---------- Trajet : bureau chef ou domicile, distances OpenStreetMap ---------- */
 type Distances = { chef: number | null; domicile: number | null };
-function TrajetBloc({ draft, settings, depot, kmCharteJour, patch, preselect, onParametres }: {
-  draft: Draft; settings: Settings; depot: Depot | undefined; kmCharteJour: number;
+function TrajetBloc({ draft, settings, depot, patch, preselect, onParametres }: {
+  draft: Draft; settings: Settings; depot: Depot | undefined;
   patch: (p: Partial<Draft>) => void; preselect: (p: Partial<Draft>) => void; onParametres: () => void;
 }) {
   const dest = depot ? adresseDepot(depot) : "";
@@ -237,27 +243,62 @@ function TrajetBloc({ draft, settings, depot, kmCharteJour, patch, preselect, on
     : dist.chef !== null ? "chef" : dist.domicile !== null ? "domicile" : null;
   const depart = draft.depart ?? plusCourt ?? "chef";
   const retour = draft.retour ?? depart;
-  const total = dist[depart] !== null && dist[retour] !== null ? Math.round((dist[depart]! + dist[retour]!) * 10) / 10 : null;
+  const kmVide = !(parseFloat(draft.kmAller) > 0) && !(parseFloat(draft.kmRetour) > 0);
+  const ancienne = kmVide && (parseFloat(draft.trajetsPA) > 0 || parseFloat(draft.trajetsDom) > 0 || draft.kmSource === "calcule");
+  const kmTxt = (o: Origine, sinon: string) => (dist[o] !== null ? String(dist[o]) : sinon);
 
-  // Présélection du trajet le plus court (sans marquer la journée comme modifiée).
+  // Journée sans km : on présélectionne le trajet le plus court et on remplit l'aller et le retour
+  // (sans marquer la journée comme modifiée).
   useEffect(() => {
-    if (!draft.depart && plusCourt && etat !== "calcul") preselect({ depart: plusCourt, retour: plusCourt });
-  }, [draft.depart, plusCourt, etat]);
+    if (!depot || ancienne || draft.kmManuel || !kmVide || etat === "calcul") return;
+    const d = draft.depart ?? plusCourt; if (!d) return;
+    const r = draft.retour ?? d;
+    if (dist[d] === null || dist[r] === null) return;
+    preselect({ depart: d, retour: r, kmAller: String(dist[d]), kmRetour: String(dist[r]) });
+  }, [depot, ancienne, draft.kmManuel, kmVide, etat, draft.depart, draft.retour, plusCourt, dist.chef, dist.domicile]);
 
-  const kmDe = (d: Origine, r: Origine) => (dist[d] !== null && dist[r] !== null ? Math.round((dist[d]! + dist[r]!) * 10) / 10 : undefined);
   const choisirDepart = (o: Origine) => {
     const r = draft.retourManuel ? retour : o;
-    patch({ depart: o, retour: r, ...(draft.kmSource === "calcule" ? { kmCalcule: kmDe(o, r) ?? draft.kmCalcule } : {}) });
+    patch({ depart: o, retour: r, kmManuel: false, kmAller: kmTxt(o, draft.kmAller), kmRetour: kmTxt(r, draft.kmRetour) });
   };
-  const choisirRetour = (o: Origine) => patch({ retour: o, retourManuel: o !== depart, ...(draft.kmSource === "calcule" ? { kmCalcule: kmDe(depart, o) ?? draft.kmCalcule } : {}) });
+  const choisirRetour = (o: Origine) => patch({ retour: o, retourManuel: o !== depart, kmManuel: false, kmRetour: kmTxt(o, draft.kmRetour) });
+  const recalculer = () => patch({ kmManuel: false, kmAller: kmTxt(depart, draft.kmAller), kmRetour: kmTxt(retour, draft.kmRetour) });
+  const passerAuCalcul = () => patch({ trajetsPA: "", trajetsDom: "", kmSource: undefined, kmCalcule: undefined, depart, retour, kmManuel: false,
+    kmAller: kmTxt(depart, ""), kmRetour: kmTxt(retour, "") });
 
   if (!depot) return null;
+  if (ancienne) return (
+    <div className="space-y-2 rounded-xl border border-dashed p-3">
+      <p className="text-xs text-muted-foreground">Journée saisie avec l'ancienne méthode (trajets de la charte). Ses km sont conservés.</p>
+      <div className="grid grid-cols-2 gap-2">
+        <NumField id="tpa" label="Trajets port d'attache" value={draft.trajetsPA} onChange={(v) => patch({ trajetsPA: v })} />
+        <NumField id="tdom" label="Trajets domicile" value={draft.trajetsDom} onChange={(v) => patch({ trajetsDom: v })} />
+      </div>
+      <Button type="button" variant="outline" size="sm" className="w-full" onClick={passerAuCalcul}>Utiliser le calcul automatique pour cette journée</Button>
+    </div>
+  );
+  const champsKm = (
+    <div className="space-y-1">
+      <div className="grid grid-cols-2 gap-2">
+        <NumField id="kmall" label={`Aller · ${ORIGINE_LABEL[depart]} → dépôt`} value={draft.kmAller} onChange={(v) => patch({ kmAller: v, kmManuel: true })} suffix="km" step="0.1" />
+        <NumField id="kmret" label={`Retour · dépôt → ${ORIGINE_LABEL[retour]}`} value={draft.kmRetour} onChange={(v) => patch({ kmRetour: v, kmManuel: true })} suffix="km" step="0.1" />
+      </div>
+      {draft.kmManuel && (
+        <p className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">Km modifiés à la main.
+          {(dist[depart] !== null || dist[retour] !== null) && <button type="button" className="font-medium text-primary underline underline-offset-2" onClick={recalculer}>Remettre les km calculés</button>}
+        </p>
+      )}
+    </div>
+  );
   if (!origines.chef && !origines.domicile) return (
-    <p className="rounded-lg border border-dashed p-2 text-xs text-muted-foreground">
-      Ajoute l'adresse de ton domicile et de ton bureau chef dans{" "}
-      <button type="button" className="font-medium text-primary underline underline-offset-2" onClick={onParametres}>Paramètres</button>{" "}
-      pour calculer les km automatiquement.
-    </p>
+    <div className="space-y-2">
+      <p className="rounded-lg border border-dashed p-2 text-xs text-muted-foreground">
+        Ajoute l'adresse de ton domicile et de ton bureau chef dans{" "}
+        <button type="button" className="font-medium text-primary underline underline-offset-2" onClick={onParametres}>Paramètres</button>{" "}
+        pour calculer les km automatiquement. En attendant, entre les km à la main.
+      </p>
+      {champsKm}
+    </div>
   );
   const Seg = ({ valeur, actif, onClick, label }: { valeur: Origine; actif: boolean; onClick: (o: Origine) => void; label: string }) => (
     <button type="button" aria-pressed={actif} disabled={!origines[valeur]} onClick={() => onClick(valeur)}
@@ -295,15 +336,7 @@ function TrajetBloc({ draft, settings, depot, kmCharteJour, patch, preselect, on
       )}
       {etat === "erreur" && <p role="alert" className="text-xs text-destructive">Une adresse n'a pas été trouvée ou le service de cartes ne répond pas. Vérifie les adresses dans Paramètres, ou utilise la charte.</p>}
 
-      <div role="group" aria-label="Km retenus" className="grid gap-1">
-        <span className="text-xs font-medium">Km retenus pour cette journée</span>
-        <div className="grid grid-cols-2 gap-2">
-          <Chip pressed={draft.kmSource !== "calcule"} onClick={() => patch({ kmSource: "charte", kmCalcule: undefined })} sub={kmFmt(kmCharteJour)}>Charte</Chip>
-          <Chip pressed={draft.kmSource === "calcule"} onClick={() => { if (total !== null || draft.kmCalcule) patch({ kmSource: "calcule", kmCalcule: total ?? draft.kmCalcule }) }}
-            sub={total !== null ? `${kmFmt(total)} · ${ORIGINE_LABEL[depart]} → ${ORIGINE_LABEL[retour]}` : draft.kmCalcule ? kmFmt(draft.kmCalcule) : "non disponible"}>Calculé</Chip>
-        </div>
-        {draft.kmSource === "calcule" && <p className="text-xs text-muted-foreground">Les trajets de la charte ne sont pas comptés ; le « Km autre » s'ajoute.</p>}
-      </div>
+      {champsKm}
     </div>
   );
 }
@@ -531,8 +564,6 @@ export function HomePage({ uid }: { uid: string }) {
   const bucket = (t: number) => (t <= 0 ? 0 : yearMax <= 0 ? 1 : Math.min(4, Math.ceil((t / yearMax) * 4)));
 
   const selDepot = depotByCode.get(draft.depot);
-  const kmChart = chartKm(selDepot, settings.region);
-  const kmDom = num(settings.charte[draft.depot]);
   const holiday = ferie(selected);
   const weekend = selDate.getDay() === 0 || selDate.getDay() === 6;
   const kmPct = Math.min(100, (yearTotals.km / SEUIL_KM_ANNUEL) * 100);
@@ -734,7 +765,7 @@ export function HomePage({ uid }: { uid: string }) {
               <legend className="sr-only">Affectation</legend>
               <div className="col-span-2 grid gap-1">
                 <Label htmlFor="depot" className="text-xs font-medium">Dépôt</Label>
-                <Select value={draft.depot || "__none"} onValueChange={(v) => patch({ depot: v === "__none" ? "" : v })}>
+                <Select value={draft.depot || "__none"} onValueChange={(v) => patch({ depot: v === "__none" ? "" : v, ...(v !== draft.depot ? { kmAller: "", kmRetour: "", kmManuel: false, depart: undefined, retour: undefined, retourManuel: false } : {}) })}>
                   <SelectTrigger id="depot" className="h-9 w-full"><SelectValue placeholder="Choisir un dépôt" /></SelectTrigger>
                   <SelectContent className="max-h-80">
                     <SelectItem value="__none">Aucun</SelectItem>
@@ -757,16 +788,15 @@ export function HomePage({ uid }: { uid: string }) {
 
             <fieldset className="space-y-2">
               <legend className="text-sm font-semibold">Kilométrage <span className="font-normal text-muted-foreground">· {money(draftCalc.montantKm)}</span></legend>
-              <div className="grid grid-cols-3 gap-2">
-                <NumField id="tpa" label="Trajets port d'attache" value={draft.trajetsPA} onChange={(v) => patch({ trajetsPA: v })} />
-                <NumField id="tdom" label="Trajets domicile" value={draft.trajetsDom} onChange={(v) => patch({ trajetsDom: v })} />
-                <NumField id="kma" label="Km autre" value={draft.kmAutre} onChange={(v) => patch({ kmAutre: v })} suffix="km" step="0.1" />
-              </div>
-              <p className="text-xs text-muted-foreground">
-                {selDepot ? <>Charte {settings.region} : {kmChart} km/trajet · Domicile : {kmDom ? `${kmDom} km/trajet` : "non défini (Paramètres)"} · Total {kmFmt(draftCalc.km)}</> : `Total ${kmFmt(draftCalc.km)}`}
-              </p>
-              <TrajetBloc draft={draft} settings={settings} depot={selDepot} kmCharteJour={kmCharte(fromDraft(draft), settings)} patch={patch}
+              <TrajetBloc draft={draft} settings={settings} depot={selDepot} patch={patch}
                 preselect={(p) => setDraft((d) => ({ ...d, ...p }))} onParametres={() => setSettingsOpen(true)} />
+              <div className="grid grid-cols-2 gap-2">
+                <NumField id="kma" label="Km autre (déplacements en plus)" value={draft.kmAutre} onChange={(v) => patch({ kmAutre: v })} suffix="km" step="0.1" />
+                <div className="flex flex-col justify-end rounded-lg bg-muted/50 px-3 py-1.5">
+                  <span className="text-xs text-muted-foreground">Total du jour</span>
+                  <span className="font-semibold tabular-nums">{kmFmt(draftCalc.km)}</span>
+                </div>
+              </div>
             </fieldset>
 
             <fieldset className="space-y-2">
@@ -1014,7 +1044,7 @@ function SettingsSheet({ open, onOpenChange, settings, onSave }: { open: boolean
             <p className="text-xs text-muted-foreground">Les distances sont calculées avec OpenStreetMap (itinéraire routier le plus court). Ton adresse reste dans ton compte : seul toi y as accès.</p>
           </fieldset>
           <fieldset className="space-y-3">
-            <legend className="text-sm font-semibold">Km du domicile par dépôt</legend>
+            <legend className="text-sm font-semibold">Km du domicile par dépôt <span className="font-normal text-muted-foreground">(anciennes journées seulement)</span></legend>
             <ul className="divide-y rounded-xl border">
               {charteRows.length === 0 && <li className="p-3 text-sm text-muted-foreground">Aucun dépôt</li>}
               {charteRows.map(([code, km]) => (
@@ -1298,7 +1328,7 @@ function RapportImpression({ compte, entries, settings, daily }: { compte: Compt
             const repas = e ? [e.dejeuner && "Déj.", e.diner && "Dîn.", e.souper && "Soup.", e.fauxFrais && "FF"].filter(Boolean).join(", ") : "";
             return (
               <tr key={d}>
-                <td>{courte(d)}</td><td>{e?.depot ? <>{e.depot}{dep ? ` ${dep.bureau}` : ""}{dep && <small><br />{adresseDepot(dep)}</small>}{e.kmSource === "calcule" && e.depart && <small><br />Trajet : {ORIGINE_LABEL[e.depart]} → {ORIGINE_LABEL[e.retour ?? e.depart]}</small>}</> : "—"}</td><td>{e?.statut ? statutLabel(e.statut) : "—"}</td>
+                <td>{courte(d)}</td><td>{e?.depot ? <>{e.depot}{dep ? ` ${dep.bureau}` : ""}{dep && <small><br />{adresseDepot(dep)}</small>}{e.depart && trajetSaisi(e) && <small><br />Aller {ORIGINE_LABEL[e.depart]} → dépôt : {kmFmt(e.kmAller)} · Retour dépôt → {ORIGINE_LABEL[e.retour ?? e.depart]} : {kmFmt(e.kmRetour)}</small>}</> : "—"}</td><td>{e?.statut ? statutLabel(e.statut) : "—"}</td>
                 <td className="n">{c.km.toLocaleString("fr-CA")}</td><td className="n">{money(c.montantKm)}</td>
                 <td className="n">{money(c.subsistance)}{repas ? <small> ({repas})</small> : null}</td><td className="n">{money(c.longue)}</td>
                 <td className="n"><b>{money(c.total)}</b></td><td>{e?.remarques ?? ""}</td>

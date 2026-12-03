@@ -12,7 +12,7 @@ et imprimer le rapport. Les données se synchronisent entre tous mes appareils a
 
 Dans **Paramètres**, entre l'adresse de ton domicile et celle de ton bureau chef. Pour chaque journée, l'application calcule
 l'aller-retour vers le dépôt depuis chacun des deux, avec OpenStreetMap (gratuit, sans clé). Elle présélectionne le plus court
-et affiche la charte à côté : tu choisis les km retenus. Les distances sont gardées sur l'appareil après le premier calcul.
+et remplit les km de l'aller et du retour (modifiables à la main). Les anciennes journées gardent leurs trajets de la charte. Les distances sont gardées sur l'appareil après le premier calcul.
 
 ## Où sont mes données ?
 
