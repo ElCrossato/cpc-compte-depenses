@@ -56,12 +56,15 @@ const EMPTY_ENTRY: Entry = {
 };
 
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+/** Km d'un trajet : toujours arrondi au km entier supérieur (23,1 → 24). */
+const kmEntier = (v: unknown) => { const n = num(v); return n > 0 ? Math.ceil(Math.round(n * 1000) / 1000) : 0 };
+const kmTexte = (v: string) => { const n = parseFloat(String(v).replace(",", ".")); return Number.isFinite(n) && n > 0 ? String(kmEntier(n)) : v };
 function normEntry(v: unknown): Entry | null {
   if (!v || typeof v !== "object") return null;
   const o = v as Record<string, unknown>;
   return {
     depot: typeof o.depot === "string" ? o.depot : "", statut: typeof o.statut === "string" ? o.statut : "",
-    trajetsPA: num(o.trajetsPA), trajetsDom: num(o.trajetsDom), kmAutre: num(o.kmAutre), kmAller: num(o.kmAller), kmRetour: num(o.kmRetour),
+    trajetsPA: num(o.trajetsPA), trajetsDom: num(o.trajetsDom), kmAutre: kmEntier(o.kmAutre), kmAller: kmEntier(o.kmAller), kmRetour: kmEntier(o.kmRetour),
     dejeuner: o.dejeuner === true, diner: o.diner === true, souper: o.souper === true, fauxFrais: o.fauxFrais === true,
     location: num(o.location), essence: num(o.essence), hotel: num(o.hotel),
     hebParente: num(o.hebParente), ffParente: num(o.ffParente), autres: num(o.autres),
@@ -71,7 +74,7 @@ function normEntry(v: unknown): Entry | null {
     ...(o.retour === "chef" || o.retour === "domicile" ? { retour: o.retour } : {}),
     ...(o.retourManuel === true ? { retourManuel: true } : {}),
     ...(o.kmManuel === true ? { kmManuel: true } : {}),
-    ...(o.kmSource === "calcule" ? { kmSource: "calcule" as const, kmCalcule: num(o.kmCalcule) } : {}),
+    ...(o.kmSource === "calcule" ? { kmSource: "calcule" as const, kmCalcule: kmEntier(o.kmCalcule) } : {}),
   };
 }
 function lireTaux(v: unknown): Taux {
@@ -154,14 +157,14 @@ const depotsSorted = [...DEPOTS].sort((a, b) => a.code.localeCompare(b.code, "fr
 interface Calc { km: number; montantKm: number; subsistance: number; longue: number; total: number }
 const ZERO: Calc = { km: 0, montantKm: 0, subsistance: 0, longue: 0, total: 0 };
 function chartKm(d: Depot | undefined, region: Settings["region"]) { return d ? num(region === "Montréal" ? d.kmMtl : d.kmQc) : 0 }
-function kmCharte(e: Entry, s: Settings) { return chartKm(depotByCode.get(e.depot), s.region) * e.trajetsPA + num(s.charte[e.depot]) * e.trajetsDom }
+function kmCharte(e: Entry, s: Settings) { return kmEntier(chartKm(depotByCode.get(e.depot), s.region)) * e.trajetsPA + kmEntier(s.charte[e.depot]) * e.trajetsDom }
 /** Km du trajet : aller + retour ; les anciennes journées gardent leurs trajets de la charte. */
 const trajetSaisi = (e: Pick<Entry, "kmAller" | "kmRetour">) => e.kmAller > 0 || e.kmRetour > 0;
-function kmTrajet(e: Entry, s: Settings) { return trajetSaisi(e) ? Math.ceil(e.kmAller) + Math.ceil(e.kmRetour) : e.kmSource === "calcule" ? num(e.kmCalcule) : kmCharte(e, s) }
+function kmTrajet(e: Entry, s: Settings) { return trajetSaisi(e) ? kmEntier(e.kmAller) + kmEntier(e.kmRetour) : e.kmSource === "calcule" ? kmEntier(e.kmCalcule) : kmCharte(e, s) }
 function calc(e: Entry | undefined, s: Settings, date: string): Calc {
   if (!e) return ZERO;
   const t = tauxPour(date, s);
-  const km = kmTrajet(e, s) + e.kmAutre;
+  const km = kmTrajet(e, s) + kmEntier(e.kmAutre);
   const montantKm = km * t.km;
   const subsistance = (e.dejeuner ? t.dejeuner : 0) + (e.diner ? t.diner : 0) + (e.souper ? t.souper : 0) + (e.fauxFrais ? t.fauxFrais : 0);
   const longue = e.location + e.essence + e.hotel + e.hebParente * t.hebergementParente + e.ffParente * t.fauxFraisParente + e.autres;
@@ -172,29 +175,31 @@ function add(a: Calc, b: Calc): Calc { return { km: a.km + b.km, montantKm: a.mo
 /* ---------- Brouillon du formulaire ---------- */
 const NUM_FIELDS = ["trajetsPA", "trajetsDom", "kmAutre", "kmAller", "kmRetour", "location", "essence", "hotel", "hebParente", "ffParente", "autres"] as const;
 type NumField = (typeof NUM_FIELDS)[number];
+const KM_FIELDS = new Set<NumField>(["kmAller", "kmRetour", "kmAutre"]);
 type Draft = Omit<Entry, NumField> & Record<NumField, string>;
 function toDraft(e: Entry | undefined): Draft {
   const x = e ?? EMPTY_ENTRY; const d = { ...x } as unknown as Draft;
-  for (const f of NUM_FIELDS) d[f] = x[f] ? String(x[f]) : "";
+  for (const f of NUM_FIELDS) d[f] = x[f] ? String(KM_FIELDS.has(f) ? kmEntier(x[f]) : x[f]) : "";
   return d;
 }
 function fromDraft(d: Draft): Entry {
   const e = { ...d } as unknown as Entry;
   for (const f of NUM_FIELDS) { const v = parseFloat(String(d[f]).replace(",", ".")); e[f] = Number.isFinite(v) && v >= 0 ? v : 0 }
   // Chaque trajet (aller, retour) est arrondi au km entier supérieur.
-  e.kmAller = Math.ceil(e.kmAller); e.kmRetour = Math.ceil(e.kmRetour);
+  e.kmAller = kmEntier(e.kmAller); e.kmRetour = kmEntier(e.kmRetour); e.kmAutre = kmEntier(e.kmAutre);
   return e;
 }
 const sansSerie = (e: Entry): Entry => { const { serie: _s, ...r } = e; void _s; return r };
 const isEmpty = (e: Entry) => JSON.stringify(sansSerie(e)) === JSON.stringify(EMPTY_ENTRY);
 
 /* ---------- Composants ---------- */
-function NumField({ id, label, value, onChange, suffix, step = "1" }: { id: string; label: string; value: string; onChange: (v: string) => void; suffix?: string; step?: string }) {
+function NumField({ id, label, value, onChange, suffix, step = "1", entier = false }: { id: string; label: string; value: string; onChange: (v: string) => void; suffix?: string; step?: string; entier?: boolean }) {
   return (
     <div className="grid gap-1">
       <Label htmlFor={id} className="text-xs font-medium">{label}</Label>
       <div className="relative">
-        <Input id={id} type="number" inputMode="decimal" min={0} step={step} value={value} onChange={(ev) => onChange(ev.target.value)} className={cn("h-9 tabular-nums", suffix && "pr-10")} />
+        <Input id={id} type="number" inputMode={entier ? "numeric" : "decimal"} min={0} step={entier ? "1" : step} value={value} onChange={(ev) => onChange(ev.target.value)}
+          onBlur={entier ? () => { const r = kmTexte(value); if (r !== value) onChange(r) } : undefined} className={cn("h-9 tabular-nums", suffix && "pr-10")} />
         {suffix && <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground" aria-hidden="true">{suffix}</span>}
       </div>
     </div>
@@ -231,7 +236,7 @@ function TrajetBloc({ draft, settings, depot, patch, preselect, onParametres }: 
       const r: Distances = { chef: null, domicile: null }; let erreur = false;
       for (const o of ["chef", "domicile"] as Origine[]) {
         if (!origines[o]) continue;
-        try { r[o] = await distanceKm(origines[o], dest) } catch { erreur = true }
+        try { r[o] = kmEntier(await distanceKm(origines[o], dest)) } catch { erreur = true }
         if (annule) return;
         setDist({ ...r });
       }
@@ -247,7 +252,7 @@ function TrajetBloc({ draft, settings, depot, patch, preselect, onParametres }: 
   const retour = draft.retour ?? depart;
   const kmVide = !(parseFloat(draft.kmAller) > 0) && !(parseFloat(draft.kmRetour) > 0);
   const ancienne = kmVide && (parseFloat(draft.trajetsPA) > 0 || parseFloat(draft.trajetsDom) > 0 || draft.kmSource === "calcule");
-  const kmTxt = (o: Origine, sinon: string) => (dist[o] !== null ? String(dist[o]) : sinon);
+  const kmTxt = (o: Origine, sinon: string) => (dist[o] !== null ? String(kmEntier(dist[o])) : sinon);
 
   // Journée sans km : on présélectionne le trajet le plus court et on remplit l'aller et le retour
   // (sans marquer la journée comme modifiée).
@@ -256,7 +261,7 @@ function TrajetBloc({ draft, settings, depot, patch, preselect, onParametres }: 
     const d = draft.depart ?? plusCourt; if (!d) return;
     const r = draft.retour ?? d;
     if (dist[d] === null || dist[r] === null) return;
-    preselect({ depart: d, retour: r, kmAller: String(dist[d]), kmRetour: String(dist[r]) });
+    preselect({ depart: d, retour: r, kmAller: String(kmEntier(dist[d])), kmRetour: String(kmEntier(dist[r])) });
   }, [depot, ancienne, draft.kmManuel, kmVide, etat, draft.depart, draft.retour, plusCourt, dist.chef, dist.domicile]);
 
   const choisirDepart = (o: Origine) => {
@@ -282,10 +287,10 @@ function TrajetBloc({ draft, settings, depot, patch, preselect, onParametres }: 
   const champsKm = (
     <div className="space-y-1">
       <div className="grid grid-cols-2 gap-2">
-        <NumField id="kmall" label={`Aller · ${ORIGINE_LABEL[depart]} → dépôt`} value={draft.kmAller} onChange={(v) => patch({ kmAller: v, kmManuel: true })} suffix="km" step="1" />
-        <NumField id="kmret" label={`Retour · dépôt → ${ORIGINE_LABEL[retour]}`} value={draft.kmRetour} onChange={(v) => patch({ kmRetour: v, kmManuel: true })} suffix="km" step="1" />
+        <NumField id="kmall" label={`Aller · ${ORIGINE_LABEL[depart]} → dépôt`} value={draft.kmAller} onChange={(v) => patch({ kmAller: v, kmManuel: true })} suffix="km" entier />
+        <NumField id="kmret" label={`Retour · dépôt → ${ORIGINE_LABEL[retour]}`} value={draft.kmRetour} onChange={(v) => patch({ kmRetour: v, kmManuel: true })} suffix="km" entier />
       </div>
-      {(/[.,]\d*[1-9]/.test(draft.kmAller) || /[.,]\d*[1-9]/.test(draft.kmRetour)) && <p className="text-xs text-muted-foreground">Les km avec décimales sont arrondis au km supérieur.</p>}
+      <p className="text-xs text-muted-foreground">Chaque trajet est arrondi au km entier supérieur.</p>
       {draft.kmManuel && (
         <p className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">Km modifiés à la main.
           {(dist[depart] !== null || dist[retour] !== null) && <button type="button" className="font-medium text-primary underline underline-offset-2" onClick={recalculer}>Remettre les km calculés</button>}
@@ -794,7 +799,7 @@ export function HomePage({ uid }: { uid: string }) {
               <TrajetBloc draft={draft} settings={settings} depot={selDepot} patch={patch}
                 preselect={(p) => setDraft((d) => ({ ...d, ...p }))} onParametres={() => setSettingsOpen(true)} />
               <div className="grid grid-cols-2 gap-2">
-                <NumField id="kma" label="Km autre (déplacements en plus)" value={draft.kmAutre} onChange={(v) => patch({ kmAutre: v })} suffix="km" step="0.1" />
+                <NumField id="kma" label="Km autre (déplacements en plus)" value={draft.kmAutre} onChange={(v) => patch({ kmAutre: v })} suffix="km" entier />
                 <div className="flex flex-col justify-end rounded-lg bg-muted/50 px-3 py-1.5">
                   <span className="text-xs text-muted-foreground">Total du jour</span>
                   <span className="font-semibold tabular-nums">{kmFmt(draftCalc.km)}</span>
