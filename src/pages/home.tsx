@@ -221,7 +221,9 @@ export function HomePage({ uid }: { uid: string }) {
   const [dirty, setDirty] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [ratesOpen, setRatesOpen] = useState(false);
-  const [comptesOpen, setComptesOpen] = useState(() => window.location.hash === "#comptes");
+  const [comptesOpen, setComptesOpen] = useState(false);
+  // Les comptes de dépenses ne s'ouvrent plus automatiquement : on retire l'ancien #comptes de l'adresse.
+  useEffect(() => { if (window.location.hash === "#comptes") history.replaceState(null, "", window.location.pathname + window.location.search) }, []);
   const [aImprimer, setAImprimer] = useState<Compte | null>(null);
   const editorRef = useRef<HTMLDivElement>(null);
   const { entries, settings, comptes } = payload;
@@ -1020,7 +1022,10 @@ function ComptesSheet({ open, onOpenChange, comptes, entries, daily, year, onSav
 
         {!edit ? (
           <div className="space-y-4 px-4 pb-6">
-            <Button className="w-full" onClick={nouveau}><Plus aria-hidden="true" />Nouveau compte de dépenses</Button>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Button className="w-full sm:flex-1" onClick={nouveau}><Plus aria-hidden="true" />Nouveau compte de dépenses</Button>
+              <Button variant="outline" className="w-full sm:w-auto" onClick={() => onOpenChange(false)}><X aria-hidden="true" />Fermer</Button>
+            </div>
             {comptes.length === 0 ? <p className="rounded-xl border border-dashed p-6 text-center text-sm text-muted-foreground">Aucun compte pour l'instant.</p> : (
               <ul className="space-y-2">
                 {[...comptes].sort((a, b) => (b.dates[0] ?? "").localeCompare(a.dates[0] ?? "")).map((c) => {
