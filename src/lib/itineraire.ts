@@ -60,16 +60,16 @@ export async function geocoder(adresse: string): Promise<Coord> {
   throw new Error("adresse introuvable");
 }
 
-/** Distance routière la plus courte (km, aller simple) entre deux adresses. */
+/** Distance routière la plus courte (km, aller simple) entre deux adresses, arrondie au km supérieur. */
 export async function distanceKm(de: string, vers: string): Promise<number> {
   const cle = `${norm(de)}→${norm(vers)}`; const cache = lire<number>(KM_KEY);
-  if (typeof cache[cle] === "number") return cache[cle];
+  if (typeof cache[cle] === "number") return Math.ceil(cache[cle]);
   const a = await geocoder(de); const b = await geocoder(vers);
   const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${a.lon},${a.lat};${b.lon},${b.lat}?overview=false&alternatives=3`);
   if (!r.ok) throw new Error(`itineraire ${r.status}`);
   const j = (await r.json()) as { code: string; routes?: { distance: number }[] };
   if (j.code !== "Ok" || !j.routes?.length) throw new Error("aucun itinéraire");
-  const km = Math.round(Math.min(...j.routes.map((x) => x.distance)) / 100) / 10;
+  const km = Math.ceil(Math.min(...j.routes.map((x) => x.distance)) / 1000);
   cache[cle] = km; ecrire(KM_KEY, cache); return km;
 }
 

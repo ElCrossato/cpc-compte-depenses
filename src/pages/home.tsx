@@ -157,7 +157,7 @@ function chartKm(d: Depot | undefined, region: Settings["region"]) { return d ? 
 function kmCharte(e: Entry, s: Settings) { return chartKm(depotByCode.get(e.depot), s.region) * e.trajetsPA + num(s.charte[e.depot]) * e.trajetsDom }
 /** Km du trajet : aller + retour ; les anciennes journées gardent leurs trajets de la charte. */
 const trajetSaisi = (e: Pick<Entry, "kmAller" | "kmRetour">) => e.kmAller > 0 || e.kmRetour > 0;
-function kmTrajet(e: Entry, s: Settings) { return trajetSaisi(e) ? e.kmAller + e.kmRetour : e.kmSource === "calcule" ? num(e.kmCalcule) : kmCharte(e, s) }
+function kmTrajet(e: Entry, s: Settings) { return trajetSaisi(e) ? Math.ceil(e.kmAller) + Math.ceil(e.kmRetour) : e.kmSource === "calcule" ? num(e.kmCalcule) : kmCharte(e, s) }
 function calc(e: Entry | undefined, s: Settings, date: string): Calc {
   if (!e) return ZERO;
   const t = tauxPour(date, s);
@@ -181,6 +181,8 @@ function toDraft(e: Entry | undefined): Draft {
 function fromDraft(d: Draft): Entry {
   const e = { ...d } as unknown as Entry;
   for (const f of NUM_FIELDS) { const v = parseFloat(String(d[f]).replace(",", ".")); e[f] = Number.isFinite(v) && v >= 0 ? v : 0 }
+  // Chaque trajet (aller, retour) est arrondi au km entier supérieur.
+  e.kmAller = Math.ceil(e.kmAller); e.kmRetour = Math.ceil(e.kmRetour);
   return e;
 }
 const sansSerie = (e: Entry): Entry => { const { serie: _s, ...r } = e; void _s; return r };
@@ -280,9 +282,10 @@ function TrajetBloc({ draft, settings, depot, patch, preselect, onParametres }: 
   const champsKm = (
     <div className="space-y-1">
       <div className="grid grid-cols-2 gap-2">
-        <NumField id="kmall" label={`Aller · ${ORIGINE_LABEL[depart]} → dépôt`} value={draft.kmAller} onChange={(v) => patch({ kmAller: v, kmManuel: true })} suffix="km" step="0.1" />
-        <NumField id="kmret" label={`Retour · dépôt → ${ORIGINE_LABEL[retour]}`} value={draft.kmRetour} onChange={(v) => patch({ kmRetour: v, kmManuel: true })} suffix="km" step="0.1" />
+        <NumField id="kmall" label={`Aller · ${ORIGINE_LABEL[depart]} → dépôt`} value={draft.kmAller} onChange={(v) => patch({ kmAller: v, kmManuel: true })} suffix="km" step="1" />
+        <NumField id="kmret" label={`Retour · dépôt → ${ORIGINE_LABEL[retour]}`} value={draft.kmRetour} onChange={(v) => patch({ kmRetour: v, kmManuel: true })} suffix="km" step="1" />
       </div>
+      {(/[.,]\d*[1-9]/.test(draft.kmAller) || /[.,]\d*[1-9]/.test(draft.kmRetour)) && <p className="text-xs text-muted-foreground">Les km avec décimales sont arrondis au km supérieur.</p>}
       {draft.kmManuel && (
         <p className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">Km modifiés à la main.
           {(dist[depart] !== null || dist[retour] !== null) && <button type="button" className="font-medium text-primary underline underline-offset-2" onClick={recalculer}>Remettre les km calculés</button>}
