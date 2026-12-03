@@ -8,6 +8,12 @@ et imprimer le rapport. Les données se synchronisent entre tous mes appareils a
 - `app.html` : l'application (connexion Google, puis calendrier et comptes de dépenses).
 - Site : https://elcrossato.github.io/cpc-compte-depenses/
 
+## Calcul des kilomètres
+
+Dans **Paramètres**, entre l'adresse de ton domicile et celle de ton bureau chef. Pour chaque journée, l'application calcule
+l'aller-retour vers le dépôt depuis chacun des deux, avec OpenStreetMap (gratuit, sans clé). Elle présélectionne le plus court
+et affiche la charte à côté : tu choisis les km retenus. Les distances sont gardées sur l'appareil après le premier calcul.
+
 ## Où sont mes données ?
 
 - Dans **Cloud Firestore** (projet Firebase `cpc-compte-depenses`, région Montréal), document `utilisateurs/<mon identifiant>`.

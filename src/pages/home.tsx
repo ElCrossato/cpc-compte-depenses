@@ -14,6 +14,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
+import { adresseDepot, distanceKm, lienGoogleMaps } from "@/lib/itineraire";
 import {
   CHARTE_AGENT_DEFAUT, DEPOTS, ferie, SEUIL_KM_ANNUEL, STATUTS, TAUX_2026, TAUX_DEFAUT, type Depot, type Taux,
 } from "@/data/reference";
@@ -28,9 +29,15 @@ interface Entry {
   remarques: string;
   /** Identifiant de série : journées créées par « Copier sur d'autres dates ». */
   serie?: string;
+  /** Trajet : point de départ et de retour (bureau chef ou domicile). */
+  depart?: Origine; retour?: Origine; retourManuel?: boolean;
+  /** Km retenus : charte (par défaut) ou distance calculée (aller + retour). */
+  kmSource?: "charte" | "calcule"; kmCalcule?: number;
 }
+type Origine = "chef" | "domicile";
+const ORIGINE_LABEL: Record<Origine, string> = { chef: "Bureau chef", domicile: "Domicile" };
 interface PeriodeTaux { debut: string; taux: Taux }
-interface Settings { nom: string; region: "Montréal" | "Québec"; tauxPeriodes: PeriodeTaux[]; charte: Record<string, number> }
+interface Settings { nom: string; region: "Montréal" | "Québec"; tauxPeriodes: PeriodeTaux[]; charte: Record<string, number>; domicile: string; bureauChef: string }
 /** Compte de dépenses : regroupe des journées ; « paye » colore les journées en vert. */
 interface Compte { id: string; nom: string; dates: string[]; statut: "attente" | "paye"; creeLe: string; payeLe: string }
 interface Payload { version: 3; entries: Record<string, Entry>; settings: Settings; comptes: Compte[] }
@@ -40,7 +47,7 @@ const KEY = `aether:${APP_ID}:records`;
 const MIGRE_KEY = `cpc:migre-nuage`;
 /** Petit résumé lu par la page d'accueil (index.html). */
 const RESUME_KEY = "cpc:resume";
-const DEFAULT_SETTINGS: Settings = { nom: "", region: "Montréal", tauxPeriodes: [{ debut: "2000-01-01", taux: TAUX_2026 }, { debut: "2027-01-01", taux: TAUX_DEFAUT }], charte: CHARTE_AGENT_DEFAUT };
+const DEFAULT_SETTINGS: Settings = { nom: "", region: "Montréal", tauxPeriodes: [{ debut: "2000-01-01", taux: TAUX_2026 }, { debut: "2027-01-01", taux: TAUX_DEFAUT }], charte: CHARTE_AGENT_DEFAUT, domicile: "", bureauChef: "" };
 const EMPTY_ENTRY: Entry = {
   depot: "", statut: "", trajetsPA: 0, trajetsDom: 0, kmAutre: 0, dejeuner: false, diner: false, souper: false, fauxFrais: false,
   location: 0, essence: 0, hotel: 0, hebParente: 0, ffParente: 0, autres: 0, remarques: "",
@@ -58,6 +65,10 @@ function normEntry(v: unknown): Entry | null {
     hebParente: num(o.hebParente), ffParente: num(o.ffParente), autres: num(o.autres),
     remarques: typeof o.remarques === "string" ? o.remarques : "",
     ...(typeof o.serie === "string" && o.serie ? { serie: o.serie } : {}),
+    ...(o.depart === "chef" || o.depart === "domicile" ? { depart: o.depart } : {}),
+    ...(o.retour === "chef" || o.retour === "domicile" ? { retour: o.retour } : {}),
+    ...(o.retourManuel === true ? { retourManuel: true } : {}),
+    ...(o.kmSource === "calcule" ? { kmSource: "calcule" as const, kmCalcule: num(o.kmCalcule) } : {}),
   };
 }
 function lireTaux(v: unknown): Taux {
@@ -99,6 +110,8 @@ function parsePayload(raw: string): Payload | null {
       region: s.region === "Québec" ? "Québec" : "Montréal",
       tauxPeriodes: lirePeriodes(s),
       charte: s.charte && typeof s.charte === "object" ? s.charte : { ...CHARTE_AGENT_DEFAUT },
+      domicile: typeof s.domicile === "string" ? s.domicile : "",
+      bureauChef: typeof s.bureauChef === "string" ? s.bureauChef : "",
     };
     const comptes: Compte[] = Array.isArray(p.comptes) ? (p.comptes as unknown[]).flatMap((c) => {
       const o = c as Record<string, unknown>;
@@ -138,10 +151,11 @@ const depotsSorted = [...DEPOTS].sort((a, b) => a.code.localeCompare(b.code, "fr
 interface Calc { km: number; montantKm: number; subsistance: number; longue: number; total: number }
 const ZERO: Calc = { km: 0, montantKm: 0, subsistance: 0, longue: 0, total: 0 };
 function chartKm(d: Depot | undefined, region: Settings["region"]) { return d ? num(region === "Montréal" ? d.kmMtl : d.kmQc) : 0 }
+function kmCharte(e: Entry, s: Settings) { return chartKm(depotByCode.get(e.depot), s.region) * e.trajetsPA + num(s.charte[e.depot]) * e.trajetsDom }
 function calc(e: Entry | undefined, s: Settings, date: string): Calc {
   if (!e) return ZERO;
   const t = tauxPour(date, s);
-  const km = chartKm(depotByCode.get(e.depot), s.region) * e.trajetsPA + num(s.charte[e.depot]) * e.trajetsDom + e.kmAutre;
+  const km = (e.kmSource === "calcule" ? num(e.kmCalcule) : kmCharte(e, s)) + e.kmAutre;
   const montantKm = km * t.km;
   const subsistance = (e.dejeuner ? t.dejeuner : 0) + (e.diner ? t.diner : 0) + (e.souper ? t.souper : 0) + (e.fauxFrais ? t.fauxFrais : 0);
   const longue = e.location + e.essence + e.hotel + e.hebParente * t.hebergementParente + e.ffParente * t.fauxFraisParente + e.autres;
@@ -187,6 +201,110 @@ function Chip({ pressed, onClick, children, sub }: { pressed: boolean; onClick: 
       <span className="font-medium">{pressed ? "✓ " : ""}{children}</span>
       <span className={cn("text-xs tabular-nums", pressed ? "text-primary-foreground" : "text-muted-foreground")}>{sub}</span>
     </button>
+  );
+}
+
+
+/* ---------- Trajet : bureau chef ou domicile, distances OpenStreetMap ---------- */
+type Distances = { chef: number | null; domicile: number | null };
+function TrajetBloc({ draft, settings, depot, kmCharteJour, patch, preselect, onParametres }: {
+  draft: Draft; settings: Settings; depot: Depot | undefined; kmCharteJour: number;
+  patch: (p: Partial<Draft>) => void; preselect: (p: Partial<Draft>) => void; onParametres: () => void;
+}) {
+  const dest = depot ? adresseDepot(depot) : "";
+  const origines: Record<Origine, string> = { chef: settings.bureauChef.trim(), domicile: settings.domicile.trim() };
+  const [dist, setDist] = useState<Distances>({ chef: null, domicile: null });
+  const [etat, setEtat] = useState<"" | "calcul" | "erreur">("");
+  useEffect(() => {
+    let annule = false; setDist({ chef: null, domicile: null });
+    if (!dest || (!origines.chef && !origines.domicile)) { setEtat(""); return }
+    setEtat("calcul");
+    (async () => {
+      const r: Distances = { chef: null, domicile: null }; let erreur = false;
+      for (const o of ["chef", "domicile"] as Origine[]) {
+        if (!origines[o]) continue;
+        try { r[o] = await distanceKm(origines[o], dest) } catch { erreur = true }
+        if (annule) return;
+        setDist({ ...r });
+      }
+      setEtat(erreur ? "erreur" : "");
+    })();
+    return () => { annule = true };
+  }, [dest, origines.chef, origines.domicile]);
+
+  const ar = (o: Origine) => (dist[o] === null ? null : dist[o]! * 2);
+  const plusCourt: Origine | null = dist.chef !== null && dist.domicile !== null ? (dist.domicile < dist.chef ? "domicile" : "chef")
+    : dist.chef !== null ? "chef" : dist.domicile !== null ? "domicile" : null;
+  const depart = draft.depart ?? plusCourt ?? "chef";
+  const retour = draft.retour ?? depart;
+  const total = dist[depart] !== null && dist[retour] !== null ? Math.round((dist[depart]! + dist[retour]!) * 10) / 10 : null;
+
+  // Présélection du trajet le plus court (sans marquer la journée comme modifiée).
+  useEffect(() => {
+    if (!draft.depart && plusCourt && etat !== "calcul") preselect({ depart: plusCourt, retour: plusCourt });
+  }, [draft.depart, plusCourt, etat]);
+
+  const kmDe = (d: Origine, r: Origine) => (dist[d] !== null && dist[r] !== null ? Math.round((dist[d]! + dist[r]!) * 10) / 10 : undefined);
+  const choisirDepart = (o: Origine) => {
+    const r = draft.retourManuel ? retour : o;
+    patch({ depart: o, retour: r, ...(draft.kmSource === "calcule" ? { kmCalcule: kmDe(o, r) ?? draft.kmCalcule } : {}) });
+  };
+  const choisirRetour = (o: Origine) => patch({ retour: o, retourManuel: o !== depart, ...(draft.kmSource === "calcule" ? { kmCalcule: kmDe(depart, o) ?? draft.kmCalcule } : {}) });
+
+  if (!depot) return null;
+  if (!origines.chef && !origines.domicile) return (
+    <p className="rounded-lg border border-dashed p-2 text-xs text-muted-foreground">
+      Ajoute l'adresse de ton domicile et de ton bureau chef dans{" "}
+      <button type="button" className="font-medium text-primary underline underline-offset-2" onClick={onParametres}>Paramètres</button>{" "}
+      pour calculer les km automatiquement.
+    </p>
+  );
+  const Seg = ({ valeur, actif, onClick, label }: { valeur: Origine; actif: boolean; onClick: (o: Origine) => void; label: string }) => (
+    <button type="button" aria-pressed={actif} disabled={!origines[valeur]} onClick={() => onClick(valeur)}
+      className={cn("min-h-10 flex-1 rounded-lg border px-2 py-1.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40",
+        actif ? "border-primary bg-primary text-primary-foreground" : "bg-card hover:bg-muted")}>
+      {label}{plusCourt === valeur && dist.chef !== null && dist.domicile !== null ? " ★" : ""}
+    </button>
+  );
+  return (
+    <div className="space-y-2 rounded-xl border bg-muted/30 p-3">
+      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
+        <div role="group" aria-label="Départ" className="grid gap-1">
+          <span className="text-xs font-medium">Départ de</span>
+          <div className="flex gap-1">{(["chef", "domicile"] as Origine[]).map((o) => <Seg key={o} valeur={o} actif={depart === o} onClick={choisirDepart} label={ORIGINE_LABEL[o]} />)}</div>
+        </div>
+        <div role="group" aria-label="Retour" className="grid gap-1">
+          <span className="text-xs font-medium">Retour vers {draft.retourManuel ? <span className="text-muted-foreground">(modifié)</span> : <span className="text-muted-foreground">(comme le départ)</span>}</span>
+          <div className="flex gap-1">{(["chef", "domicile"] as Origine[]).map((o) => <Seg key={o} valeur={o} actif={retour === o} onClick={choisirRetour} label={ORIGINE_LABEL[o]} />)}</div>
+        </div>
+      </div>
+
+      <ul className="grid gap-1 text-xs" aria-live="polite">
+        {(["chef", "domicile"] as Origine[]).filter((o) => origines[o]).map((o) => (
+          <li key={o} className={cn("flex items-center justify-between gap-2 rounded-md px-2 py-1", plusCourt === o && dist.chef !== null && dist.domicile !== null && "bg-[#9dd099]/40")}>
+            <span>Aller-retour {o === "chef" ? "bureau chef" : "domicile"} ↔ {depot.bureau}</span>
+            <span className="flex items-center gap-2 tabular-nums">
+              <b>{ar(o) !== null ? kmFmt(ar(o)!) : etat === "calcul" ? "calcul…" : "—"}</b>
+              <a className="text-primary underline underline-offset-2" href={lienGoogleMaps(origines[o], dest)} target="_blank" rel="noreferrer">Carte</a>
+            </span>
+          </li>
+        ))}
+      </ul>
+      {plusCourt && dist.chef !== null && dist.domicile !== null && dist.chef !== dist.domicile && (
+        <p className="text-xs"><b>Suggestion :</b> partir du {plusCourt === "chef" ? "bureau chef" : "domicile"}, plus court de {kmFmt(Math.abs(ar("chef")! - ar("domicile")!))}.</p>
+      )}
+      {etat === "erreur" && <p role="alert" className="text-xs text-destructive">Une adresse n'a pas été trouvée ou le service de cartes ne répond pas. Vérifie les adresses dans Paramètres, ou utilise la charte.</p>}
+
+      <div role="group" aria-label="Km retenus" className="grid gap-1">
+        <span className="text-xs font-medium">Km retenus pour cette journée</span>
+        <div className="grid grid-cols-2 gap-2">
+          <Chip pressed={draft.kmSource !== "calcule"} onClick={() => patch({ kmSource: "charte", kmCalcule: undefined })} sub={kmFmt(kmCharteJour)}>Charte</Chip>
+          <Chip pressed={draft.kmSource === "calcule"} onClick={() => { if (total !== null || draft.kmCalcule) patch({ kmSource: "calcule", kmCalcule: total ?? draft.kmCalcule }) }}
+            sub={total !== null ? `${kmFmt(total)} · ${ORIGINE_LABEL[depart]} → ${ORIGINE_LABEL[retour]}` : draft.kmCalcule ? kmFmt(draft.kmCalcule) : "non disponible"}>Calculé</Chip>
+        </div>
+        {draft.kmSource === "calcule" && <p className="text-xs text-muted-foreground">Les trajets de la charte ne sont pas comptés ; le « Km autre » s'ajoute.</p>}
+      </div>
+    </div>
   );
 }
 
@@ -623,7 +741,7 @@ export function HomePage({ uid }: { uid: string }) {
                     {depotsSorted.map((d) => <SelectItem key={d.code} value={d.code}>{d.code} · {d.bureau}</SelectItem>)}
                   </SelectContent>
                 </Select>
-                {selDepot && <p className="text-xs text-muted-foreground">{selDepot.adresse}</p>}
+                {selDepot && <p className="text-xs text-muted-foreground">{adresseDepot(selDepot)}</p>}
               </div>
               <div className="col-span-2 grid gap-1">
                 <Label htmlFor="statut" className="text-xs font-medium">Statut</Label>
@@ -647,6 +765,8 @@ export function HomePage({ uid }: { uid: string }) {
               <p className="text-xs text-muted-foreground">
                 {selDepot ? <>Charte {settings.region} : {kmChart} km/trajet · Domicile : {kmDom ? `${kmDom} km/trajet` : "non défini (Paramètres)"} · Total {kmFmt(draftCalc.km)}</> : `Total ${kmFmt(draftCalc.km)}`}
               </p>
+              <TrajetBloc draft={draft} settings={settings} depot={selDepot} kmCharteJour={kmCharte(fromDraft(draft), settings)} patch={patch}
+                preselect={(p) => setDraft((d) => ({ ...d, ...p }))} onParametres={() => setSettingsOpen(true)} />
             </fieldset>
 
             <fieldset className="space-y-2">
@@ -882,6 +1002,18 @@ function SettingsSheet({ open, onOpenChange, settings, onSave }: { open: boolean
             </div>
           </fieldset>
           <fieldset className="space-y-3">
+            <legend className="text-sm font-semibold">Adresses pour le calcul des km</legend>
+            <div className="grid gap-1">
+              <Label htmlFor="adr-dom" className="text-xs">Adresse du domicile</Label>
+              <Input id="adr-dom" autoComplete="street-address" placeholder="No, rue, ville, code postal" value={s.domicile} onChange={(e) => setS({ ...s, domicile: e.target.value })} />
+            </div>
+            <div className="grid gap-1">
+              <Label htmlFor="adr-chef" className="text-xs">Adresse du bureau chef</Label>
+              <Input id="adr-chef" placeholder="No, rue, ville, code postal" value={s.bureauChef} onChange={(e) => setS({ ...s, bureauChef: e.target.value })} />
+            </div>
+            <p className="text-xs text-muted-foreground">Les distances sont calculées avec OpenStreetMap (itinéraire routier le plus court). Ton adresse reste dans ton compte : seul toi y as accès.</p>
+          </fieldset>
+          <fieldset className="space-y-3">
             <legend className="text-sm font-semibold">Km du domicile par dépôt</legend>
             <ul className="divide-y rounded-xl border">
               {charteRows.length === 0 && <li className="p-3 text-sm text-muted-foreground">Aucun dépôt</li>}
@@ -1095,7 +1227,9 @@ function ComptesSheet({ open, onOpenChange, comptes, entries, daily, year, onSav
                     {edit.dates.map((d) => { const c = daily.get(d) ?? ZERO; return (
                       <TableRow key={d}>
                         <TableHead scope="row" className="font-medium first-letter:uppercase">{courte(d)}</TableHead>
-                        <TableCell>{entries[d]?.depot || "—"}</TableCell>
+                        <TableCell>{(() => { const dep = depotByCode.get(entries[d]?.depot ?? ""); return dep
+                          ? <><span className="font-medium">{dep.code} · {dep.bureau}</span><span className="block text-xs text-muted-foreground">{adresseDepot(dep)}</span></>
+                          : entries[d]?.depot || "—" })()}</TableCell>
                         <TableCell className="text-right tabular-nums">{c.km.toLocaleString("fr-CA")}</TableCell>
                         <TableCell className="text-right tabular-nums">{money(c.total)}</TableCell>
                         <TableCell className="w-10"><Button variant="ghost" size="icon" aria-label={`Retirer le ${courte(d)}`} onClick={() => setEdit({ ...edit, dates: edit.dates.filter((x) => x !== d) })}><X /></Button></TableCell>
@@ -1150,6 +1284,7 @@ function RapportImpression({ compte, entries, settings, daily }: { compte: Compt
         <div className="rpt-meta">
           <p><b>{compte.nom}</b></p>
           <p>{settings.nom} · Port d'attache : {settings.region}</p>
+          {settings.bureauChef && <p>Bureau chef : {settings.bureauChef}</p>}
           <p>Période : {periodeDe(compte.dates)}</p>
           <p>Statut : {compte.statut === "paye" ? `Payé${compte.payeLe ? ` le ${fromIso(compte.payeLe).toLocaleDateString("fr-CA")}` : ""}` : "En attente de paiement"}</p>
         </div>
@@ -1163,7 +1298,7 @@ function RapportImpression({ compte, entries, settings, daily }: { compte: Compt
             const repas = e ? [e.dejeuner && "Déj.", e.diner && "Dîn.", e.souper && "Soup.", e.fauxFrais && "FF"].filter(Boolean).join(", ") : "";
             return (
               <tr key={d}>
-                <td>{courte(d)}</td><td>{e?.depot ? `${e.depot}${dep ? ` ${dep.bureau}` : ""}` : "—"}</td><td>{e?.statut ? statutLabel(e.statut) : "—"}</td>
+                <td>{courte(d)}</td><td>{e?.depot ? <>{e.depot}{dep ? ` ${dep.bureau}` : ""}{dep && <small><br />{adresseDepot(dep)}</small>}{e.kmSource === "calcule" && e.depart && <small><br />Trajet : {ORIGINE_LABEL[e.depart]} → {ORIGINE_LABEL[e.retour ?? e.depart]}</small>}</> : "—"}</td><td>{e?.statut ? statutLabel(e.statut) : "—"}</td>
                 <td className="n">{c.km.toLocaleString("fr-CA")}</td><td className="n">{money(c.montantKm)}</td>
                 <td className="n">{money(c.subsistance)}{repas ? <small> ({repas})</small> : null}</td><td className="n">{money(c.longue)}</td>
                 <td className="n"><b>{money(c.total)}</b></td><td>{e?.remarques ?? ""}</td>
