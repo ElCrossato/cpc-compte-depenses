@@ -8,6 +8,13 @@ et imprimer le rapport. Les données se synchronisent entre tous mes appareils a
 - `app.html` : l'application (connexion Google, puis calendrier et comptes de dépenses).
 - Site : https://elcrossato.github.io/cpc-compte-depenses/
 
+## Détail par journée (pour recopier le compte de dépenses)
+
+Dans **Comptes de dépenses**, ouvre un compte : l'onglet **Détail par journée** montre chaque date avec le dépôt, l'adresse de départ
+et l'adresse d'arrivée de chaque trajet (aller et retour), les km, le per diem choisi (déjeuner, dîner, souper, faux frais), les autres
+frais et les remarques. Chaque adresse a son bouton **Copier**, chaque journée aussi, et **Copier tout** copie le compte au complet.
+Le rapport imprimé contient la même section.
+
 ## Calcul des kilomètres
 
 Dans **Paramètres**, entre l'adresse de ton domicile et celle de ton bureau chef. Pour chaque journée, l'application calcule

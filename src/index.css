@@ -299,5 +299,9 @@ body {
   #rapport-impression tr { break-inside: avoid; }
   #rapport-impression .rpt-sign { display: flex; gap: 48px; margin-top: 40px; }
   #rapport-impression .rpt-sign p { flex: 1; border-top: 1px solid #111111; padding-top: 4px; }
+  #rapport-impression .rpt-detail { margin-top: 16px; }
+  #rapport-impression .rpt-detail h2 { color: #004990; font-size: 12pt; font-weight: 700; margin-bottom: 6px; }
+  #rapport-impression .rpt-jour { border: 1px solid #bfbfbf; border-left: 4px solid #004990; padding: 4px 8px; margin-bottom: 6px; break-inside: avoid; line-height: 1.4; }
+  #rapport-impression .rpt-jour-t { display: flex; justify-content: space-between; gap: 8px; }
   #rapport-impression .rpt-foot { margin-top: 16px; font-size: 8pt; color: #4d4d4d; }
 }

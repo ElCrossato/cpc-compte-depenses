@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { doc, onSnapshot, serverTimestamp, setDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
-import { BadgeDollarSign, ChevronLeft, ChevronRight, Pencil, Save, Settings2, Trash2, TriangleAlert, Plus, X, Receipt, Printer, CircleCheck, Undo2, Cloud, CloudOff, LoaderCircle, Upload, Copy, CalendarCheck, Layers } from "lucide-react";
+import { BadgeDollarSign, ChevronLeft, ChevronRight, Pencil, Save, Settings2, Trash2, TriangleAlert, Plus, X, Receipt, Printer, CircleCheck, Undo2, Cloud, CloudOff, LoaderCircle, Upload, Copy, CalendarCheck, Layers, ClipboardCopy, MapPin } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -892,7 +892,7 @@ export function HomePage({ uid }: { uid: string }) {
       </aside>
 
       <CopieSheet open={copieOpen} onOpenChange={setCopieOpen} source={selected} entries={entries} total={draftCalc.total} onConfirm={copier} />
-      <ComptesSheet open={comptesOpen} onOpenChange={setComptesOpen} comptes={comptes} entries={entries} daily={daily} year={year}
+      <ComptesSheet open={comptesOpen} onOpenChange={setComptesOpen} comptes={comptes} entries={entries} settings={settings} daily={daily} year={year}
         onSave={(c) => write((p) => ({ ...p, comptes: p.comptes.some((x) => x.id === c.id) ? p.comptes.map((x) => (x.id === c.id ? c : x)) : [...p.comptes, c] }))}
         onDelete={(id) => write((p) => ({ ...p, comptes: p.comptes.filter((x) => x.id !== id) }))}
         onPrint={(c) => setAImprimer(c)} />
@@ -1139,11 +1139,123 @@ function periodeDe(dates: string[]) {
   return dates.length === 1 ? f(dates[0]) : `${f(dates[0])} au ${f(dates[dates.length - 1])}`;
 }
 
-function ComptesSheet({ open, onOpenChange, comptes, entries, daily, year, onSave, onDelete, onPrint }: {
-  open: boolean; onOpenChange: (o: boolean) => void; comptes: Compte[]; entries: Record<string, Entry>; daily: Map<string, Calc>; year: number;
+/* ---------- Détail par journée (pour recopier dans le système de Postes Canada) ---------- */
+interface TrajetDetail { type: string; de: string; deAdr: string; a: string; aAdr: string; calcul: string; km: number }
+interface Detail { depot: string; depotAdresse: string; statut: string; trajets: TrajetDetail[]; repas: { nom: string; montant: number }[]; autres: { nom: string; valeur: string }[]; remarques: string; calc: Calc }
+function detailJour(date: string, e: Entry, s: Settings): Detail {
+  const t = tauxPour(date, s); const dep = depotByCode.get(e.depot);
+  const depLib = dep ? `${dep.code} · ${dep.bureau}` : e.depot || "—";
+  const depAdr = dep ? adresseDepot(dep) : "";
+  const origAdr = (o: Origine) => (o === "chef" ? s.bureauChef : s.domicile).trim();
+  const trajets: TrajetDetail[] = [];
+  if (trajetSaisi(e)) {
+    const dpt: Origine = e.depart ?? "chef"; const ret: Origine = e.retour ?? dpt;
+    if (e.kmAller > 0) trajets.push({ type: "Aller", de: ORIGINE_LABEL[dpt], deAdr: origAdr(dpt), a: depLib, aAdr: depAdr, calcul: "", km: kmEntier(e.kmAller) });
+    if (e.kmRetour > 0) trajets.push({ type: "Retour", de: depLib, deAdr: depAdr, a: ORIGINE_LABEL[ret], aAdr: origAdr(ret), calcul: "", km: kmEntier(e.kmRetour) });
+  } else if (e.kmSource === "calcule" && e.kmCalcule) {
+    trajets.push({ type: "Aller-retour", de: "Départ", deAdr: "", a: depLib, aAdr: depAdr, calcul: "", km: kmEntier(e.kmCalcule) });
+  } else {
+    if (e.trajetsPA) { const k = kmEntier(chartKm(dep, s.region)); trajets.push({ type: "Port d'attache", de: `Port d'attache ${s.region}`, deAdr: origAdr("chef"), a: depLib, aAdr: depAdr, calcul: `${e.trajetsPA} × ${k} km = `, km: k * e.trajetsPA }) }
+    if (e.trajetsDom) { const k = kmEntier(s.charte[e.depot]); trajets.push({ type: "Domicile", de: "Domicile", deAdr: origAdr("domicile"), a: depLib, aAdr: depAdr, calcul: `${e.trajetsDom} × ${k} km = `, km: k * e.trajetsDom }) }
+  }
+  if (e.kmAutre) trajets.push({ type: "Autre", de: "—", deAdr: "", a: "—", aAdr: "", calcul: "", km: kmEntier(e.kmAutre) });
+  const repas = ([["Déjeuner", e.dejeuner, t.dejeuner], ["Dîner", e.diner, t.diner], ["Souper", e.souper, t.souper], ["Faux frais", e.fauxFrais, t.fauxFrais]] as const)
+    .filter(([, on]) => on).map(([nom, , montant]) => ({ nom, montant }));
+  const autres: { nom: string; valeur: string }[] = [];
+  if (e.location) autres.push({ nom: "Location auto", valeur: money(e.location) });
+  if (e.essence) autres.push({ nom: "Essence", valeur: money(e.essence) });
+  if (e.hotel) autres.push({ nom: "Hôtel", valeur: money(e.hotel) });
+  if (e.hebParente) autres.push({ nom: "Hébergement parenté", valeur: `${e.hebParente} nuit${e.hebParente > 1 ? "s" : ""} × ${money(t.hebergementParente)} = ${money(e.hebParente * t.hebergementParente)}` });
+  if (e.ffParente) autres.push({ nom: "Faux frais parenté", valeur: `${e.ffParente} × ${money(t.fauxFraisParente)} = ${money(e.ffParente * t.fauxFraisParente)}` });
+  if (e.autres) autres.push({ nom: "Autres", valeur: money(e.autres) });
+  return { depot: depLib, depotAdresse: depAdr, statut: STATUTS.find((x) => x.code === e.statut)?.label ?? e.statut, trajets, repas, autres, remarques: e.remarques.trim(), calc: calc(e, s, date) };
+}
+const lieu = (nom: string, adr: string) => (adr ? `${nom} — ${adr}` : nom);
+function texteJour(date: string, d: Detail): string {
+  const l: string[] = [`${longDate(fromIso(date))} — Total ${money(d.calc.total)}`];
+  l.push(`Dépôt : ${d.depot}${d.depotAdresse ? ` (${d.depotAdresse})` : ""}`);
+  if (d.statut) l.push(`Statut : ${d.statut}`);
+  for (const t of d.trajets) l.push(t.type === "Autre" ? `Autre trajet : ${t.km.toLocaleString("fr-CA")} km` : `Trajet ${t.type} : de ${lieu(t.de, t.deAdr)} → à ${lieu(t.a, t.aAdr)} · ${t.calcul}${t.km.toLocaleString("fr-CA")} km`);
+  if (d.trajets.length) l.push(`Kilométrage : ${kmFmt(d.calc.km)} = ${money(d.calc.montantKm)}`);
+  l.push(`Per diem : ${d.repas.length ? d.repas.map((r) => `${r.nom} ${money(r.montant)}`).join(", ") : "aucun"}`);
+  for (const a of d.autres) l.push(`${a.nom} : ${a.valeur}`);
+  if (d.remarques) l.push(`Remarques : ${d.remarques}`);
+  return l.join("\n");
+}
+async function copierTexte(txt: string, quoi: string) {
+  try { await navigator.clipboard.writeText(txt); toast.success(`${quoi} copié${quoi.startsWith("Adresse") ? "e" : ""}`, { description: "Prêt à coller." }) }
+  catch { toast.error("Copie impossible", { description: "Le navigateur a refusé l'accès au presse-papiers." }) }
+}
+function AdresseLigne({ libelle, nom, adresse, couleur, quand }: { libelle: string; nom: string; adresse: string; couleur: string; quand: string }) {
+  return (
+    <div className="flex items-start gap-1.5">
+      <MapPin className={cn("mt-1 size-3.5 shrink-0", couleur)} aria-hidden="true" />
+      <p className="min-w-0 flex-1 py-0.5"><span className="font-medium">{libelle} :</span> {lieu(nom, adresse)}</p>
+      {adresse && (
+        <Button type="button" variant="ghost" size="sm" className="h-7 shrink-0 px-2 text-xs" onClick={() => copierTexte(adresse, `Adresse de ${libelle.toLowerCase()}`)}
+          aria-label={`Copier l'adresse de ${libelle.toLowerCase()} du ${quand}`}><ClipboardCopy aria-hidden="true" />Copier</Button>
+      )}
+    </div>
+  );
+}
+function DetailJourCard({ date, detail }: { date: string; detail: Detail }) {
+  const d = detail; const quand = courte(date);
+  return (
+    <article aria-labelledby={`dj-${date}`} className="rounded-xl border bg-card p-3">
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b pb-2">
+        <div>
+          <h3 id={`dj-${date}`} className="text-sm font-semibold first-letter:uppercase">{longDate(fromIso(date))}</h3>
+          <p className="text-xs text-muted-foreground">{d.depot}{d.statut ? ` · ${d.statut}` : ""}</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-base font-semibold tabular-nums text-primary">{money(d.calc.total)}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => copierTexte(texteJour(date, d), "Détail de la journée")} aria-label={`Copier le détail du ${quand}`}><ClipboardCopy aria-hidden="true" />Copier</Button>
+        </div>
+      </div>
+      <dl className="mt-2 grid gap-3 text-sm">
+        <div>
+          <dt className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Trajets · {kmFmt(d.calc.km)} · {money(d.calc.montantKm)}</dt>
+          {d.trajets.length === 0 ? <dd className="text-muted-foreground">Aucun trajet</dd> : d.trajets.map((t, i) => (
+            <dd key={i} className="mt-1 rounded-lg bg-muted/60 p-2">
+              <p className="text-xs font-medium">{t.type === "Autre" ? "Autre trajet" : t.type} · {t.calcul}<span className="tabular-nums">{t.km.toLocaleString("fr-CA")} km</span></p>
+              {t.type !== "Autre" && <>
+                <AdresseLigne libelle="Départ" nom={t.de} adresse={t.deAdr} couleur="text-[#2e7d32]" quand={quand} />
+                <AdresseLigne libelle="Arrivée" nom={t.a} adresse={t.aAdr} couleur="text-[#ca261a]" quand={quand} />
+              </>}
+            </dd>
+          ))}
+        </div>
+        <div>
+          <dt className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Per diem · {money(d.calc.subsistance)}</dt>
+          <dd className="mt-1 flex flex-wrap gap-1.5">
+            {d.repas.length === 0 ? <span className="text-muted-foreground">Aucun</span> : d.repas.map((r) => (
+              <Badge key={r.nom} variant="outline" className="text-foreground">✓ {r.nom} · <span className="tabular-nums">{money(r.montant)}</span></Badge>
+            ))}
+          </dd>
+        </div>
+        {d.autres.length > 0 && (
+          <div>
+            <dt className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Longue durée / autres · {money(d.calc.longue)}</dt>
+            {d.autres.map((a) => <dd key={a.nom} className="flex justify-between gap-2"><span>{a.nom}</span><span className="tabular-nums">{a.valeur}</span></dd>)}
+          </div>
+        )}
+        {d.remarques && (
+          <div>
+            <dt className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Remarques</dt>
+            <dd className="whitespace-pre-wrap">{d.remarques}</dd>
+          </div>
+        )}
+      </dl>
+    </article>
+  );
+}
+
+function ComptesSheet({ open, onOpenChange, comptes, entries, settings, daily, year, onSave, onDelete, onPrint }: {
+  open: boolean; onOpenChange: (o: boolean) => void; comptes: Compte[]; entries: Record<string, Entry>; settings: Settings; daily: Map<string, Calc>; year: number;
   onSave: (c: Compte) => boolean; onDelete: (id: string) => boolean; onPrint: (c: Compte) => void;
 }) {
   const [edit, setEdit] = useState<Compte | null>(null);
+  const [vue, setVue] = useState<"detail" | "resume">("detail");
   const [du, setDu] = useState(""); const [au, setAu] = useState(""); const [uneDate, setUneDate] = useState("");
   useEffect(() => { if (!open) setEdit(null) }, [open]);
 
@@ -1250,6 +1362,24 @@ function ComptesSheet({ open, onOpenChange, comptes, entries, daily, year, onSav
                 </div>
               </fieldset>
 
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div role="group" aria-label="Affichage des journées" className="inline-flex rounded-lg bg-muted p-1">
+                  {([["detail", "Détail par journée"], ["resume", "Résumé"]] as const).map(([v, l]) => (
+                    <button key={v} type="button" aria-pressed={vue === v} onClick={() => setVue(v)}
+                      className={cn("min-h-8 rounded-md px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", vue === v ? "bg-card shadow-sm" : "text-muted-foreground hover:text-foreground")}>{l}</button>
+                  ))}
+                </div>
+                <Button type="button" variant="outline" size="sm" disabled={!edit.dates.length}
+                  onClick={() => copierTexte(edit.dates.filter((d) => entries[d]).map((d) => texteJour(d, detailJour(d, entries[d], settings))).join("\n\n"), "Détail de toutes les journées")}>
+                  <ClipboardCopy aria-hidden="true" />Copier tout
+                </Button>
+              </div>
+              {vue === "detail" ? (
+                <div className="space-y-2">
+                  {edit.dates.length === 0 ? <p className="rounded-xl border border-dashed p-6 text-center text-sm text-muted-foreground">Ajoutez des dates : le détail de chaque journée s'affichera ici.</p>
+                    : edit.dates.map((d) => entries[d] ? <DetailJourCard key={d} date={d} detail={detailJour(d, entries[d], settings)} /> : null)}
+                </div>
+              ) : (
               <div className="overflow-x-auto rounded-xl border">
                 <Table>
                   <caption className="sr-only">Journées du compte {edit.nom}</caption>
@@ -1276,6 +1406,7 @@ function ComptesSheet({ open, onOpenChange, comptes, entries, daily, year, onSav
                   </TableBody>
                 </Table>
               </div>
+              )}
 
               <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 {([["Kilométrage", `${money(t.montantKm)}`, kmFmt(t.km)], ["Subsistance", money(t.subsistance), ""], ["Longue durée / autres", money(t.longue), ""], ["Total", money(t.total), `${edit.dates.length} jour${edit.dates.length > 1 ? "s" : ""}`]] as const).map(([l, v, sub], i) => (
@@ -1347,6 +1478,18 @@ function RapportImpression({ compte, entries, settings, daily }: { compte: Compt
           <tr><th colSpan={3}>Total · {compte.dates.length} jour{compte.dates.length > 1 ? "s" : ""}</th><td className="n">{t.km.toLocaleString("fr-CA")}</td><td className="n">{money(t.montantKm)}</td><td className="n">{money(t.subsistance)}</td><td className="n">{money(t.longue)}</td><td className="n"><b>{money(t.total)}</b></td><td /></tr>
         </tfoot>
       </table>
+      <section className="rpt-detail">
+        <h2>Détail par journée</h2>
+        {compte.dates.map((d) => { const e = entries[d]; if (!e) return null; const x = detailJour(d, e, settings); return (
+          <div key={d} className="rpt-jour">
+            <p className="rpt-jour-t"><b>{courte(d)}</b> · {x.depot}{x.statut ? ` · ${x.statut}` : ""} <span className="n">Total {money(x.calc.total)}</span></p>
+            {x.trajets.map((t, i) => <p key={i}>{t.type === "Autre" ? `Autre trajet : ${t.km.toLocaleString("fr-CA")} km` : <>Trajet {t.type} : <b>De</b> {lieu(t.de, t.deAdr)} <b>→ À</b> {lieu(t.a, t.aAdr)} · {t.calcul}{t.km.toLocaleString("fr-CA")} km</>}</p>)}
+            <p>Per diem : {x.repas.length ? x.repas.map((r) => `${r.nom} ${money(r.montant)}`).join(" · ") : "aucun"}</p>
+            {x.autres.length > 0 && <p>{x.autres.map((a) => `${a.nom} : ${a.valeur}`).join(" · ")}</p>}
+            {x.remarques && <p>Remarques : {x.remarques}</p>}
+          </div>
+        ) })}
+      </section>
       <div className="rpt-sign"><p>Signature de l'employé</p><p>Signature du gestionnaire</p></div>
       <p className="rpt-foot">Imprimé le {new Date().toLocaleDateString("fr-CA", { day: "numeric", month: "long", year: "numeric" })}</p>
     </div>
