@@ -31,6 +31,17 @@ jobs:
       - name: Creer projet Android
         run: npx cap add android
 
+      - name: Ajouter configuration Firebase
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+
+      - name: Configurer Google Services Gradle
+        run: |
+          sed -i '/apply plugin: .com.android.application./a apply plugin: "com.google.gms.google-services"' android/app/build.gradle
+          sed -i '/dependencies {/a\        classpath "com.google.gms:google-services:4.4.4"' android/build.gradle
+
       - name: Synchroniser Capacitor
         run: npx cap sync android
 
