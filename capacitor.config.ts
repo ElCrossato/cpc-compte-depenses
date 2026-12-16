@@ -4,7 +4,14 @@ const config: CapacitorConfig = {
   appId: 'com.elcrossato.cpccomptedepenses',
   appName: 'CPC Compte de Dépenses',
   webDir: 'dist',
-  bundledWebRuntime: false
+  bundledWebRuntime: false,
+
+  plugins: {
+    FirebaseAuthentication: {
+      skipNativeAuth: false,
+      providers: ['google'],
+    },
+  },
 };
 
 export default config;
