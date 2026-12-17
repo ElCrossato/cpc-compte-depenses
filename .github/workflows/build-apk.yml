@@ -22,6 +22,9 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Installer Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Installer les dependances
         run: npm install
 
@@ -31,30 +34,122 @@ jobs:
       - name: Creer projet Android
         run: npx cap add android
 
-      - name: Ajouter configuration Firebase Android
+      - name: Ajouter Firebase Android
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           if [ -z "$GOOGLE_SERVICES_JSON" ]; then
-            echo "Erreur : secret GOOGLE_SERVICES_JSON manquant"
+            echo "Secret Firebase manquant"
             exit 1
           fi
+
           printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+
           python3 -m json.tool android/app/google-services.json > /dev/null
+
+      - name: Configurer Google Services et connexion Google
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path("android/build.gradle")
+          text = root.read_text()
+
+          dependency = "classpath 'com.google.gms:google-services:4.4.2'"
+
+          if dependency not in text:
+              text = text.replace(
+                  "dependencies {",
+                  "dependencies {\n        " + dependency,
+                  1
+              )
+
+          root.write_text(text)
+
+          app = Path("android/app/build.gradle")
+          text = app.read_text()
+
+          plugin = "apply plugin: 'com.google.gms.google-services'"
+
+          if plugin not in text:
+              text += "\n" + plugin + "\n"
+
+          app.write_text(text)
+
+          variables = Path("android/variables.gradle")
+          text = variables.read_text()
+
+          if "rgcfaIncludeGoogle" not in text:
+              text += "\next.rgcfaIncludeGoogle = true\n"
+
+          variables.write_text(text)
+          PY
 
       - name: Synchroniser Capacitor
         run: npx cap sync android
 
-      - name: Construire APK
+      - name: Restaurer cle de signature
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Cle de signature manquante"
+            exit 1
+          fi
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" |
+            sed '/-----BEGIN CERTIFICATE-----/d; /-----END CERTIFICATE-----/d' |
+            tr -d '\r\n' |
+            base64 --decode > android/cpc-compte-depenses.jks
+
+          keytool -list \
+            -keystore android/cpc-compte-depenses.jks \
+            -storepass "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" \
+            -alias cpc-depenses > /dev/null
+
+      - name: Construire APK Release
         working-directory: android
-        run: chmod +x gradlew && ./gradlew assembleDebug
-        
-      - name: Afficher empreinte SHA-1
-        working-directory: android
-        run: | keytool -printcert -jarfile app/build/outputs/apk/debug/app-debug.apk
-        
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Signer APK
+        env:
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -e
+
+          APK_UNSIGNED="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          APK_ALIGNED="android/app/build/outputs/apk/release/app-aligned.apk"
+          APK_FINAL="android/app/build/outputs/apk/release/CPC-Compte-de-Depenses.apk"
+
+          if [ ! -f "$APK_UNSIGNED" ]; then
+            echo "APK non signe introuvable"
+            exit 1
+          fi
+
+          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 \
+            "$APK_UNSIGNED" "$APK_ALIGNED"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks android/cpc-compte-depenses.jks \
+            --ks-key-alias cpc-depenses \
+            --ks-pass env:STORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --out "$APK_FINAL" \
+            "$APK_ALIGNED"
+
+          "$BUILD_TOOLS/apksigner" verify \
+            --verbose \
+            --print-certs \
+            "$APK_FINAL"
+
       - name: Sauvegarder APK
         uses: actions/upload-artifact@v4
         with:
           name: CPC-Compte-de-Depenses-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: android/app/build/outputs/apk/release/CPC-Compte-de-Depenses.apk
+          if-no-files-found: error
