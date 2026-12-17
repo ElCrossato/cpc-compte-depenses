@@ -23,16 +23,61 @@ function Connexion() {
   const [erreur, setErreur] = useState("");
   const [enCours, setEnCours] = useState(false);
   const connecter = async () => {
-    setErreur(""); setEnCours(true);
-    try { await signInWithPopup(auth, googleProvider) }
-    catch (e) {
-      const code = (e as { code?: string }).code ?? "";
-      if (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment") {
-        await signInWithRedirect(auth, googleProvider); return;
+  setErreur("");
+  setEnCours(true);
+
+  try {
+    if (Capacitor.isNativePlatform()) {
+      // Android : connexion Google native
+      const result = await FirebaseAuthentication.signInWithGoogle();
+
+      const idToken = result.credential?.idToken;
+      const accessToken = result.credential?.accessToken;
+
+      if (!idToken && !accessToken) {
+        throw new Error("Aucun jeton Google reçu.");
       }
-      if (code !== "auth/popup-closed-by-user" && code !== "auth/cancelled-popup-request") setErreur("La connexion n'a pas fonctionné. Réessaie.");
-    } finally { setEnCours(false) }
-  };
+
+      // Connecter aussi Firebase JavaScript pour accéder à Firestore
+      const credential = GoogleAuthProvider.credential(
+        idToken ?? null,
+        accessToken ?? null
+      );
+
+      await signInWithCredential(auth, credential);
+
+    } else {
+      // Windows et navigateur Web : connexion habituelle
+      try {
+        await signInWithPopup(auth, googleProvider);
+      } catch (e) {
+        const code = (e as { code?: string }).code ?? "";
+
+        if (
+          code === "auth/popup-blocked" ||
+          code === "auth/operation-not-supported-in-this-environment"
+        ) {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        }
+
+        throw e;
+      }
+    }
+  } catch (e) {
+    const code = (e as { code?: string }).code ?? "";
+
+    if (
+      code !== "auth/popup-closed-by-user" &&
+      code !== "auth/cancelled-popup-request"
+    ) {
+      console.error("Erreur connexion Google :", e);
+      setErreur("La connexion Google a échoué. Réessaie.");
+    }
+  } finally {
+    setEnCours(false);
+  }
+};
   return (
     <div id="travail" className="flex flex-1 items-center justify-center bg-gradient-to-br from-[#004990] via-[#0467c6] to-[#3685d1] px-4 py-16">
       <div className="w-full max-w-sm rounded-3xl bg-white p-8 text-center text-[#111111] shadow-2xl">
