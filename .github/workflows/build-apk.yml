@@ -22,8 +22,12 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Installer Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verifier Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          test -d "$ANDROID_HOME"
+          test -x "$ANDROID_HOME/platform-tools/adb"
+          ls "$ANDROID_HOME/build-tools"
 
       - name: Installer les dependances
         run: npm install
