@@ -25,6 +25,7 @@
     "tailwindcss": "^4.2.2"
   },
   "devDependencies": {
+    "@capacitor/assets": "^3.0.5",
     "@capacitor/cli": "^7.0.0",
     "@tailwindcss/vite": "^4.2.2",
     "@types/node": "^24.3.0",
