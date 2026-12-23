@@ -92,6 +92,14 @@ jobs:
       - name: Synchroniser Capacitor
         run: npx cap sync android
 
+      - name: Preparer icone Android
+        run: |
+          mkdir -p assets
+          cp public/Depenses-icon.png assets/icon.png
+
+      - name: Generer icones Android
+        run: npx capacitor-assets generate --android --iconBackgroundColor '#004990' --iconBackgroundColorDark '#004990'
+      
       - name: Restaurer cle de signature
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
