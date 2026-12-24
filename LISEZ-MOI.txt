@@ -1,21 +1,17 @@
-CPC Compte de Depenses - ajout du menu Administration generale
+CPC Compte de Depenses - Publication independante des 3 sections
 
-Ce ZIP contient uniquement des fichiers A AJOUTER dans le depot GitHub.
-Il ne contient pas les fichiers existants et ne les supprime pas.
+FICHIERS A REMPLACER DANS GITHUB :
+- src/components/admin-general.tsx
+- src/lib/global-config.ts
 
-1. Dans GitHub, decompresser le ZIP sur votre ordinateur.
-2. Televerser son contenu a la racine du depot en respectant les dossiers.
-3. Dans GitHub > Actions, lancer manuellement 'Installer administration CPC'.
-   Le workflow adapte src/pages/home.tsx, verifie npm run build et enregistre le changement.
-4. NE PAS publier ni utiliser la nouvelle administration avant d'avoir adapte les regles Firebase.
-5. Le fichier REGLES_FIREBASE_A_ADAPTER.txt fournit le bloc a ajouter, pas un remplacement complet.
+Ces deux fichiers remplacent les versions existantes. Aucun autre fichier n'est a changer.
+Dans GitHub, televerser les deux fichiers dans leurs dossiers respectifs et confirmer le remplacement.
+Attendre la publication GitHub Pages verte avant d'ouvrir l'application et de recharger avec Ctrl+Maj+R.
 
-IMPORTANT : Le code du projet actuel n'a pas pu etre telecharge pour faire un test complet ici.
-Le workflow arrete l'installation si les reperes de home.tsx ont change ou si la compilation echoue.
-La connexion Android Google native reste un chantier distinct.
+Trois boutons independants et trois dates distinctes : montants, depots, statuts.
+Chaque publication utilise une transaction Firestore qui lit la configuration actuelle avant d'ecrire.
+Les autres categories ne sont pas modifiees; l'historique existant est conserve.
 
-Historique : les configurations sont versionnees par date, et les depots/statuts retires
-restent accessibles pour les anciennes dates. Les taux officiels remplacent les taux
-personnels pour les calculs de toutes les journees. Verifier les anciens rapports avant publication.
-
-Sauvegarder le depot avant de lancer le workflow. Ne pas supprimer les anciennes regles Firebase.
+ATTENTION : Ne pas republier les valeurs pour tester. Verifier d'abord la presence des trois boutons.
+Faire une sauvegarde du depot. Les tests complets avec le depot actuel ne sont pas possibles ici.
+Aucune modification des regles Firebase n'est requise pour cette mise a jour.
