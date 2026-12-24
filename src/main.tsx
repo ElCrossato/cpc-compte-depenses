@@ -110,7 +110,7 @@ function Racine() {
         <div role="status" className="flex flex-1 items-center justify-center gap-2 py-24 text-sm text-muted-foreground">
           <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />Chargement…
         </div>
-      ) : user ? <HomePage key={user.uid} uid={user.uid} /> : <Connexion />}
+      ) : user ? <HomePage key={user.uid} uid={user.uid} email={user.email} /> : <Connexion />}
     </AppShell>
   );
 }
