@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { doc, onSnapshot, serverTimestamp, setDoc } from "firebase/firestore";
-import { db } from "@/lib/firebase";
+import { db, auth } from "@/lib/firebase";
+import { AdminGeneral } from "@/components/admin-general";
+import { lireConfiguration, suivreConfiguration, depotsPour, statutsPour, tauxGlobalPour, type ConfigurationGlobale } from "@/lib/global-config";
 import { BadgeDollarSign, ChevronLeft, ChevronRight, Pencil, Save, Settings2, Trash2, TriangleAlert, Plus, X, Receipt, Printer, CircleCheck, Undo2, Cloud, CloudOff, LoaderCircle, Upload, Copy, CalendarCheck, Layers, ClipboardCopy, MapPin } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -96,10 +98,9 @@ function lirePeriodes(s: Record<string, unknown>): PeriodeTaux[] {
   if (s.taux) return [{ debut: "2000-01-01", taux: TAUX_2026 }, { debut: "2027-01-01", taux: lireTaux(s.taux) }];
   return DEFAULT_SETTINGS.tauxPeriodes;
 }
-function tauxPour(date: string, s: Settings): Taux {
-  let t = s.tauxPeriodes[0]?.taux ?? TAUX_DEFAUT;
-  for (const p of s.tauxPeriodes) if (p.debut <= date) t = p.taux;
-  return t;
+function tauxPour(date: string, _s: Settings): Taux {
+  void _s;
+  return tauxGlobalPour(date);
 }
 function parsePayload(raw: string): Payload | null {
   try {
@@ -151,20 +152,25 @@ const fromIso = (s: string) => { const [y, m, d] = s.split("-").map(Number); ret
 const money = (n: number) => n.toLocaleString("fr-CA", { style: "currency", currency: "CAD" });
 const kmFmt = (n: number) => `${n.toLocaleString("fr-CA", { maximumFractionDigits: 1 })} km`;
 const longDate = (d: Date) => d.toLocaleDateString("fr-CA", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
-const depotByCode = new Map(DEPOTS.map((d) => [d.code, d]));
-const depotsSorted = [...DEPOTS].sort((a, b) => a.code.localeCompare(b.code, "fr", { numeric: true }));
+let depotByCode = new Map(DEPOTS.map((d) => [d.code, d]));
+let depotsSorted = [...DEPOTS].sort((a, b) => a.code.localeCompare(b.code, "fr", { numeric: true }));
+function actualiserDepots(date: string) {
+  const l = depotsPour(date);
+  depotByCode = new Map(l.map(d => [d.code, d]));
+  depotsSorted = [...l].sort((a,b) => a.code.localeCompare(b.code, 'fr', {numeric:true}));
+}
 
 interface Calc { km: number; montantKm: number; subsistance: number; longue: number; total: number }
 const ZERO: Calc = { km: 0, montantKm: 0, subsistance: 0, longue: 0, total: 0 };
 function chartKm(d: Depot | undefined, region: Settings["region"]) { return d ? num(region === "Montréal" ? d.kmMtl : d.kmQc) : 0 }
-function kmCharte(e: Entry, s: Settings) { return kmEntier(chartKm(depotByCode.get(e.depot), s.region)) * e.trajetsPA + kmEntier(s.charte[e.depot]) * e.trajetsDom }
+function kmCharte(e: Entry, s: Settings, date: string) { return kmEntier(chartKm(depotsPour(date).find(d => d.code === e.depot), s.region)) * e.trajetsPA + kmEntier(s.charte[e.depot]) * e.trajetsDom }
 /** Km du trajet : aller + retour ; les anciennes journées gardent leurs trajets de la charte. */
 const trajetSaisi = (e: Pick<Entry, "kmAller" | "kmRetour">) => e.kmAller > 0 || e.kmRetour > 0;
-function kmTrajet(e: Entry, s: Settings) { return trajetSaisi(e) ? kmEntier(e.kmAller) + kmEntier(e.kmRetour) : e.kmSource === "calcule" ? kmEntier(e.kmCalcule) : kmCharte(e, s) }
+function kmTrajet(e: Entry, s: Settings, date: string) { return trajetSaisi(e) ? kmEntier(e.kmAller) + kmEntier(e.kmRetour) : e.kmSource === "calcule" ? kmEntier(e.kmCalcule) : kmCharte(e, s, date) }
 function calc(e: Entry | undefined, s: Settings, date: string): Calc {
   if (!e) return ZERO;
   const t = tauxPour(date, s);
-  const km = kmTrajet(e, s) + kmEntier(e.kmAutre);
+  const km = kmTrajet(e, s, date) + kmEntier(e.kmAutre);
   const montantKm = km * t.km;
   const subsistance = (e.dejeuner ? t.dejeuner : 0) + (e.diner ? t.diner : 0) + (e.souper ? t.souper : 0) + (e.fauxFrais ? t.fauxFrais : 0);
   const longue = e.location + e.essence + e.hotel + e.hebParente * t.hebergementParente + e.ffParente * t.fauxFraisParente + e.autres;
@@ -380,6 +386,11 @@ export function HomePage({ uid }: { uid: string }) {
   const [dirty, setDirty] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [ratesOpen, setRatesOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [config, setConfig] = useState<ConfigurationGlobale>(() => lireConfiguration());
+  const admin = auth.currentUser?.email?.toLowerCase() === 'surfr1982@gmail.com' && auth.currentUser?.emailVerified === true;
+  useEffect(() => suivreConfiguration(setConfig, () => toast.error('Configuration générale indisponible')), []);
+  void config;
   const [comptesOpen, setComptesOpen] = useState(false);
   // Les comptes de dépenses ne s'ouvrent plus automatiquement : on retire l'ancien #comptes de l'adresse.
   useEffect(() => { if (window.location.hash === "#comptes") history.replaceState(null, "", window.location.pathname + window.location.search) }, []);
@@ -571,7 +582,10 @@ export function HomePage({ uid }: { uid: string }) {
   }, [daily, year]);
   const bucket = (t: number) => (t <= 0 ? 0 : yearMax <= 0 ? 1 : Math.min(4, Math.ceil((t / yearMax) * 4)));
 
+  actualiserDepots(selected);
   const selDepot = depotByCode.get(draft.depot);
+  const depotsJour = depotsSorted;
+  const statutsJour = statutsPour(selected);
   const holiday = ferie(selected);
   const weekend = selDate.getDay() === 0 || selDate.getDay() === 6;
   const kmPct = Math.min(100, (yearTotals.km / SEUIL_KM_ANNUEL) * 100);
@@ -777,7 +791,7 @@ export function HomePage({ uid }: { uid: string }) {
                   <SelectTrigger id="depot" className="h-9 w-full"><SelectValue placeholder="Choisir un dépôt" /></SelectTrigger>
                   <SelectContent className="max-h-80">
                     <SelectItem value="__none">Aucun</SelectItem>
-                    {depotsSorted.map((d) => <SelectItem key={d.code} value={d.code}>{d.code} · {d.bureau}</SelectItem>)}
+                    {depotsJour.map((d) => <SelectItem key={d.code} value={d.code}>{d.code} · {d.bureau}</SelectItem>)}
                   </SelectContent>
                 </Select>
                 {selDepot && <p className="text-xs text-muted-foreground">{adresseDepot(selDepot)}</p>}
@@ -788,7 +802,7 @@ export function HomePage({ uid }: { uid: string }) {
                   <SelectTrigger id="statut" className="h-9 w-full"><SelectValue placeholder="Choisir un statut" /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__none">Aucun</SelectItem>
-                    {STATUTS.map((s) => <SelectItem key={s.code} value={s.code}>{s.label}</SelectItem>)}
+                    {statutsJour.map((s) => <SelectItem key={s.code} value={s.code}>{s.label}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>
@@ -897,9 +911,11 @@ export function HomePage({ uid }: { uid: string }) {
         onDelete={(id) => write((p) => ({ ...p, comptes: p.comptes.filter((x) => x.id !== id) }))}
         onPrint={(c) => setAImprimer(c)} />
       {aImprimer && createPortal(<RapportImpression compte={aImprimer} entries={entries} settings={settings} daily={daily} />, document.body)}
-      <RatesSheet open={ratesOpen} onOpenChange={setRatesOpen} periodes={settings.tauxPeriodes}
-        onSave={(tp) => { if (write((p) => ({ ...p, settings: { ...p.settings, tauxPeriodes: tp } }))) { toast.success("Montants enregistrés"); setRatesOpen(false) } }} />
+      <RatesSheet open={ratesOpen} onOpenChange={setRatesOpen} periodes={config.versions.map(v => ({debut:v.debut,taux:v.taux}))}
+        onSave={() => { toast.error('Seul l’administrateur peut modifier les montants officiels.'); }} />
+      {admin && <AdminGeneral open={adminOpen} onOpenChange={setAdminOpen} config={config} />}
       <SettingsSheet open={settingsOpen} onOpenChange={setSettingsOpen} settings={settings}
+        admin={admin} onAdmin={() => { setSettingsOpen(false); setAdminOpen(true); }}
         onSave={(s) => { if (write((p) => ({ ...p, settings: s }))) { toast.success("Paramètres enregistrés"); setSettingsOpen(false) } }} />
     </div>
   );
@@ -1012,7 +1028,7 @@ const TAUX_LABELS: [keyof Taux, string][] = [
   ["km", "Taux au km"], ["dejeuner", "Déjeuner"], ["diner", "Dîner"], ["souper", "Souper"],
   ["fauxFrais", "Faux frais"], ["hebergementParente", "Hébergement parenté"], ["fauxFraisParente", "Faux frais parenté"],
 ];
-function SettingsSheet({ open, onOpenChange, settings, onSave }: { open: boolean; onOpenChange: (o: boolean) => void; settings: Settings; onSave: (s: Settings) => void }) {
+function SettingsSheet({ open, onOpenChange, settings, onSave, admin, onAdmin }: { open: boolean; onOpenChange: (o: boolean) => void; settings: Settings; onSave: (s: Settings) => void; admin: boolean; onAdmin: () => void }) {
   const [s, setS] = useState(settings);
   const [newDepot, setNewDepot] = useState("");
   useEffect(() => { if (open) setS(settings) }, [open, settings]);
@@ -1076,6 +1092,7 @@ function SettingsSheet({ open, onOpenChange, settings, onSave }: { open: boolean
             </div>
           </fieldset>
           <Button type="submit" className="w-full">Enregistrer les paramètres</Button>
+          {admin && <Button type="button" variant="outline" className="w-full" onClick={onAdmin}>Administration générale (privé)</Button>}
         </form>
       </SheetContent>
     </Sheet>
@@ -1104,9 +1121,9 @@ function RatesSheet({ open, onOpenChange, periodes, onSave }: { open: boolean; o
               <div className="flex items-end gap-2">
                 <div className="grid flex-1 gap-1">
                   <Label htmlFor={`deb-${i}`} className="text-xs">En vigueur à partir du</Label>
-                  <Input id={`deb-${i}`} type="date" value={p.debut} onChange={(e) => upd(i, { debut: e.target.value })} className="h-9" />
+                  <Input disabled id={`deb-${i}`} type="date" value={p.debut} onChange={(e) => upd(i, { debut: e.target.value })} className="h-9" />
                 </div>
-                {list.length > 1 && (
+                {false && list.length > 1 && (
                   <Button type="button" variant="ghost" size="sm" onClick={() => setList((l) => l.filter((_, j) => j !== i))}><Trash2 aria-hidden="true" />Retirer</Button>
                 )}
               </div>
@@ -1119,11 +1136,11 @@ function RatesSheet({ open, onOpenChange, periodes, onSave }: { open: boolean; o
             </fieldset>
           ))}
           {(doublon || invalide) && <p role="alert" className="text-sm font-medium text-destructive">{doublon ? "Deux périodes ont la même date de début." : "Chaque période doit avoir une date de début."}</p>}
-          <Button type="button" variant="outline" className="w-full"
+          <Button type="button" variant="outline" className="w-full" disabled
             onClick={() => setList((l) => { const last = [...l].sort((a, b) => a.debut.localeCompare(b.debut)).at(-1); return [...l, { debut: iso(new Date()), taux: { ...(last?.taux ?? TAUX_DEFAUT) } }] })}>
             <Plus aria-hidden="true" />Nouvelle période de taux
           </Button>
-          <Button type="submit" className="w-full" disabled={doublon || invalide}>Enregistrer les montants</Button>
+          <p className="text-sm text-muted-foreground">Montants officiels en lecture seule. Seul l’administrateur peut les modifier dans Paramètres.</p>
         </form>
       </SheetContent>
     </Sheet>
@@ -1143,7 +1160,7 @@ function periodeDe(dates: string[]) {
 interface TrajetDetail { type: string; de: string; deAdr: string; a: string; aAdr: string; calcul: string; km: number }
 interface Detail { depot: string; depotAdresse: string; statut: string; trajets: TrajetDetail[]; repas: { nom: string; montant: number }[]; autres: { nom: string; valeur: string }[]; remarques: string; calc: Calc }
 function detailJour(date: string, e: Entry, s: Settings): Detail {
-  const t = tauxPour(date, s); const dep = depotByCode.get(e.depot);
+  const t = tauxPour(date, s); const dep = depotsPour(date).find(d => d.code === e.depot);
   const depLib = dep ? `${dep.code} · ${dep.bureau}` : e.depot || "—";
   const depAdr = dep ? adresseDepot(dep) : "";
   const origAdr = (o: Origine) => (o === "chef" ? s.bureauChef : s.domicile).trim();
@@ -1168,7 +1185,7 @@ function detailJour(date: string, e: Entry, s: Settings): Detail {
   if (e.hebParente) autres.push({ nom: "Hébergement parenté", valeur: `${e.hebParente} nuit${e.hebParente > 1 ? "s" : ""} × ${money(t.hebergementParente)} = ${money(e.hebParente * t.hebergementParente)}` });
   if (e.ffParente) autres.push({ nom: "Faux frais parenté", valeur: `${e.ffParente} × ${money(t.fauxFraisParente)} = ${money(e.ffParente * t.fauxFraisParente)}` });
   if (e.autres) autres.push({ nom: "Autres", valeur: money(e.autres) });
-  return { depot: depLib, depotAdresse: depAdr, statut: STATUTS.find((x) => x.code === e.statut)?.label ?? e.statut, trajets, repas, autres, remarques: e.remarques.trim(), calc: calc(e, s, date) };
+  return { depot: depLib, depotAdresse: depAdr, statut: statutsPour(date).find((x) => x.code === e.statut)?.label ?? e.statut, trajets, repas, autres, remarques: e.remarques.trim(), calc: calc(e, s, date) };
 }
 const lieu = (nom: string, adr: string) => (adr ? `${nom} — ${adr}` : nom);
 function texteJour(date: string, d: Detail): string {
@@ -1445,7 +1462,7 @@ function ComptesSheet({ open, onOpenChange, comptes, entries, settings, daily, y
 /* ---------- Rapport imprimable ---------- */
 function RapportImpression({ compte, entries, settings, daily }: { compte: Compte; entries: Record<string, Entry>; settings: Settings; daily: Map<string, Calc> }) {
   const t = totalDe(compte.dates, daily);
-  const statutLabel = (c: string) => STATUTS.find((s) => s.code === c)?.label ?? c;
+  const statutLabel = (c: string, date: string) => statutsPour(date).find((s) => s.code === c)?.label ?? c;
   return (
     <div id="rapport-impression" lang="fr-CA">
       <div className="rpt-head">
@@ -1463,11 +1480,11 @@ function RapportImpression({ compte, entries, settings, daily }: { compte: Compt
           <tr><th>Date</th><th>Dépôt</th><th>Statut</th><th>Km</th><th>Kilométrage</th><th>Repas / faux frais</th><th>Longue durée / autres</th><th>Total</th><th>Remarques</th></tr>
         </thead>
         <tbody>
-          {compte.dates.map((d) => { const e = entries[d]; const c = daily.get(d) ?? ZERO; const dep = e ? depotByCode.get(e.depot) : undefined;
+          {compte.dates.map((d) => { const e = entries[d]; const c = daily.get(d) ?? ZERO; const dep = e ? depotsPour(d).find(x => x.code === e.depot) : undefined;
             const repas = e ? [e.dejeuner && "Déj.", e.diner && "Dîn.", e.souper && "Soup.", e.fauxFrais && "FF"].filter(Boolean).join(", ") : "";
             return (
               <tr key={d}>
-                <td>{courte(d)}</td><td>{e?.depot ? <>{e.depot}{dep ? ` ${dep.bureau}` : ""}{dep && <small><br />{adresseDepot(dep)}</small>}{e.depart && trajetSaisi(e) && <small><br />Aller {ORIGINE_LABEL[e.depart]} → dépôt : {kmFmt(e.kmAller)} · Retour dépôt → {ORIGINE_LABEL[e.retour ?? e.depart]} : {kmFmt(e.kmRetour)}</small>}</> : "—"}</td><td>{e?.statut ? statutLabel(e.statut) : "—"}</td>
+                <td>{courte(d)}</td><td>{e?.depot ? <>{e.depot}{dep ? ` ${dep.bureau}` : ""}{dep && <small><br />{adresseDepot(dep)}</small>}{e.depart && trajetSaisi(e) && <small><br />Aller {ORIGINE_LABEL[e.depart]} → dépôt : {kmFmt(e.kmAller)} · Retour dépôt → {ORIGINE_LABEL[e.retour ?? e.depart]} : {kmFmt(e.kmRetour)}</small>}</> : "—"}</td><td>{e?.statut ? statutLabel(e.statut, d) : "—"}</td>
                 <td className="n">{c.km.toLocaleString("fr-CA")}</td><td className="n">{money(c.montantKm)}</td>
                 <td className="n">{money(c.subsistance)}{repas ? <small> ({repas})</small> : null}</td><td className="n">{money(c.longue)}</td>
                 <td className="n"><b>{money(c.total)}</b></td><td>{e?.remarques ?? ""}</td>
