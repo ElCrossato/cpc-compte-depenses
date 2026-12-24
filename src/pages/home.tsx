@@ -363,7 +363,7 @@ const HEAT = [
   "bg-[#004990] text-white",
 ];
 
-export function HomePage({ uid }: { uid: string }) {
+export function HomePage({ uid, email }: { uid: string; email: string | null }) {
   // Données d'avant la synchronisation (ce navigateur) : servent seulement à l'offre d'envoi unique.
   const legacy = useRef(readStore());
   const [migrationFaite, setMigrationFaite] = useState(() => { try { return window.localStorage.getItem(MIGRE_KEY) === "1" } catch { return true } });
@@ -388,7 +388,7 @@ export function HomePage({ uid }: { uid: string }) {
   const [ratesOpen, setRatesOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
   const [config, setConfig] = useState<ConfigurationGlobale>(() => lireConfiguration());
-  const admin = auth.currentUser?.email?.toLowerCase() === 'surfr1982@gmail.com' && auth.currentUser?.emailVerified === true;
+  const admin = email?.toLowerCase() === 'surfr1982@gmail.com';
   useEffect(() => suivreConfiguration(setConfig, () => toast.error('Configuration générale indisponible')), []);
   void config;
   const [comptesOpen, setComptesOpen] = useState(false);
