@@ -1,0 +1,15 @@
+ATTENTION : ne pas remplacer toutes les regles existantes sans les examiner.
+Ajouter ce bloc DANS match /databases/{database}/documents { ... } :
+
+match /configuration/{documentId} {
+  allow read: if request.auth != null;
+  allow create, update: if request.auth != null
+    && request.auth.token.email == 'surfr1982@gmail.com'
+    && request.auth.token.email_verified == true
+    && documentId == 'generale';
+  allow delete: if false;
+}
+
+Conserver les regles existantes sur /utilisateurs/{uid} pour proteger les donnees individuelles.
+Ne pas publier les nouvelles regles avant verification de la structure actuelle.
+IMPORTANT : ne pas autoriser l'ecriture globale avec un simple test de champ dans le document.

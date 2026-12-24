@@ -1,0 +1,21 @@
+CPC Compte de Depenses - ajout du menu Administration generale
+
+Ce ZIP contient uniquement des fichiers A AJOUTER dans le depot GitHub.
+Il ne contient pas les fichiers existants et ne les supprime pas.
+
+1. Dans GitHub, decompresser le ZIP sur votre ordinateur.
+2. Televerser son contenu a la racine du depot en respectant les dossiers.
+3. Dans GitHub > Actions, lancer manuellement 'Installer administration CPC'.
+   Le workflow adapte src/pages/home.tsx, verifie npm run build et enregistre le changement.
+4. NE PAS publier ni utiliser la nouvelle administration avant d'avoir adapte les regles Firebase.
+5. Le fichier REGLES_FIREBASE_A_ADAPTER.txt fournit le bloc a ajouter, pas un remplacement complet.
+
+IMPORTANT : Le code du projet actuel n'a pas pu etre telecharge pour faire un test complet ici.
+Le workflow arrete l'installation si les reperes de home.tsx ont change ou si la compilation echoue.
+La connexion Android Google native reste un chantier distinct.
+
+Historique : les configurations sont versionnees par date, et les depots/statuts retires
+restent accessibles pour les anciennes dates. Les taux officiels remplacent les taux
+personnels pour les calculs de toutes les journees. Verifier les anciens rapports avant publication.
+
+Sauvegarder le depot avant de lancer le workflow. Ne pas supprimer les anciennes regles Firebase.
