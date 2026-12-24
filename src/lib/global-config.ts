@@ -1,9 +1,9 @@
-import { doc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, onSnapshot, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { DEPOTS, STATUTS, TAUX_2026, TAUX_DEFAUT, type Depot, type Taux } from '@/data/reference';
 
 export type StatutGlobal = { code: string; label: string };
-export type VersionGlobale = { debut: string; depots: Depot[]; statuts: StatutGlobal[]; taux: Taux };
+export type VersionGlobale = { debut: string; depots: Depot[]; statuts: StatutGlobal[]; taux: Taux; changes?: ('taux' | 'depots' | 'statuts')[] };
 export type ConfigurationGlobale = { versions: VersionGlobale[] };
 const debutInitial = '2000-01-01';
 const defaults: ConfigurationGlobale = { versions: [
@@ -33,6 +33,35 @@ export function suivreConfiguration(onChange: (c: ConfigurationGlobale) => void,
     const c = { versions }; definirConfiguration(c); onChange(c);
   }, onError);
 }
-export function enregistrerConfiguration(c: ConfigurationGlobale) {
-  return setDoc(globalRef, { versions: c.versions, misAJour: serverTimestamp() });
+/** Modifie uniquement la catégorie choisie dans une transaction Firestore.
+ * Les autres catégories et périodes sont conservées depuis la dernière version serveur. */
+export async function publierCategorie<K extends 'taux' | 'depots' | 'statuts'>(
+  categorie: K, debut: string, valeur: VersionGlobale[K]
+): Promise<void> {
+  await runTransaction(db, async transaction => {
+    const snap = await transaction.get(globalRef);
+    const brut = snap.data();
+    const courant: ConfigurationGlobale = brut && Array.isArray(brut.versions) && brut.versions.length
+      ? { versions: brut.versions as VersionGlobale[] }
+      : lireConfiguration();
+    const base = versionPour(debut, courant);
+    const versions = courant.versions.filter(v => v.debut !== debut);
+    const existante = courant.versions.find(v => v.debut === debut);
+    const modifiee: VersionGlobale = { ...(existante ?? base), debut, [categorie]: valeur, changes: [...new Set([...(existante?.changes ?? (existante ? ['taux', 'depots', 'statuts'] as const : [])), categorie])] };
+    versions.push(modifiee);
+    versions.sort((a, b) => a.debut.localeCompare(b.debut));
+    // Une publication ultérieure d'une autre catégorie ne doit pas annuler ce changement.
+    let propager = false;
+    for (const v of versions) {
+      if (v.debut === debut) { propager = true; continue; }
+      if (v.debut > debut && propager) {
+        // Les anciennes versions sans métadonnées représentent des périodes officielles complètes.
+        if (!v.changes || v.changes.includes(categorie)) break;
+        if (categorie === 'taux') v.taux = valeur as Taux;
+        if (categorie === 'depots') v.depots = valeur as Depot[];
+        if (categorie === 'statuts') v.statuts = valeur as StatutGlobal[];
+      }
+    }
+    transaction.set(globalRef, { versions, misAJour: serverTimestamp() });
+  });
 }
